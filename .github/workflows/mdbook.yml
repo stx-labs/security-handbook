@@ -22,8 +22,9 @@ jobs:
           persist-credentials: false
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
       - name: Test the gh wrapper
-        # age comes from the flake's pinned nixpkgs, so the real-age test runs.
-        run: nix shell --inputs-from . nixpkgs#age nixpkgs#flock -c python3 -m unittest discover -s tests -v
+        # age, flock and jq come from the flake's pinned nixpkgs, so the tests
+        # that need the real tools run, and run against known versions.
+        run: nix shell --inputs-from . nixpkgs#age nixpkgs#flock nixpkgs#jq -c python3 -m unittest discover -s tests -v
       - name: Check flake
         run: nix flake check
       - name: Build HTML and PDF

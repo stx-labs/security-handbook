@@ -124,15 +124,15 @@ class WrapperTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + source + "\n")
         path.chmod(0o755)
 
-    def run_wrapper(self, *args, tty=False, **extra_env):
+    def run_wrapper(self, *args, tty=False, cwd=None, **extra_env):
         """Run the wrapper. With tty=True, stdin and stderr are a terminal, as a refresh requires."""
         command = [SHELL, str(WRAPPER), *args]
         env = self.env | extra_env
         if not tty:
-            return subprocess.run(command, env=env, text=True, capture_output=True,
+            return subprocess.run(command, env=env, cwd=cwd, text=True, capture_output=True,
                                   stdin=subprocess.DEVNULL)
         master, slave = pty.openpty()
-        process = subprocess.Popen(command, env=env, text=True, stdin=slave,
+        process = subprocess.Popen(command, env=env, cwd=cwd, text=True, stdin=slave,
                                    stdout=subprocess.PIPE, stderr=slave)
         os.close(slave)
         stderr = b""
@@ -201,11 +201,33 @@ class WrapperTests(unittest.TestCase):
         self.assert_fails("could not store the refresh token", "age-login", FAIL_SAVE="1")
         self.assert_fails("in a terminal", "api", "user")
 
-    def test_login_names_a_missing_age_keygen(self):
+    def test_a_missing_tool_is_named_before_contacting_github(self):
+        # A refresh that cannot finish would use up the stored refresh token.
         if shutil.which("age-keygen", path="/usr/bin:/bin"):
             self.skipTest("age-keygen is installed in the system path")
+        self.login()
+        self.expire_cache()
+        (self.root / "curl.log").unlink()
         (self.bin / "age-keygen").unlink()
-        self.assert_fails("age-keygen not found", "age-login", PATH=f"{self.bin}:/usr/bin:/bin")
+        path = f"{self.bin}:/usr/bin:/bin"
+        self.assert_fails("age-keygen not found", "api", "user", tty=True, PATH=path)
+        self.assert_fails("age-keygen not found", "age-login", PATH=path)
+        self.assertEqual(self.touches(), 1)
+        self.assertEqual(self.log("curl.log"), "")
+
+    def test_a_cached_token_needs_no_lock(self):
+        # A login waiting in another terminal holds the lock for minutes.
+        self.login()
+        self.script("flock", "exit 1")
+        self.assertEqual(self.run_wrapper("api", "user").stdout.strip(), "loginaccess")
+        self.assert_fails("", "age-logout")
+        self.assertTrue((self.conf / "refresh.age").exists())
+
+    def test_login_names_the_remedy_if_the_old_cache_cannot_be_cleared(self):
+        # GitHub has issued the tokens by then: say to revoke them.
+        self.login()
+        self.script("rm", 'case "$*" in */cache*) exit 1 ;; esac\nexec /bin/rm "$@"')
+        self.assert_fails("revoke GitHub CLI", "age-login")
 
     def test_identity_must_be_a_fido2_identity(self):
         # A native age key would protect nothing: refuse it before any use.
@@ -220,6 +242,8 @@ class WrapperTests(unittest.TestCase):
         self.expire_cache()
         (self.conf / "identity").write_text("AGE-PLUGIN-FIDO2PRF-1TEST\n" + native)
         self.assert_fails("not an age-plugin-fido2prf identity", "api", "user", tty=True)
+        # No refresh can happen, so -h is help and goes without a token.
+        self.assertEqual(self.run_wrapper("pr", "list", "-h", tty=True).stdout.strip(), "no-token")
         self.assertEqual(self.touches(), 1)
         self.assertEqual(self.refreshes(), 0)
 
@@ -273,6 +297,7 @@ class WrapperTests(unittest.TestCase):
         responses = ('{"access_token":"","refresh_token":"newrefresh","expires_in":28800}',
                      '{"access_token":"access123","refresh_token":"newrefresh","expires_in":0}',
                      '{"access_token":"access123","refresh_token":"newrefresh","expires_in":"1+1"}',
+                     '{"access_token":"access123","refresh_token":"newrefresh","expires_in":1e300}',
                      '{"refresh_token":"newrefresh"}')
         self.login()
         self.expire_cache()
@@ -284,6 +309,11 @@ class WrapperTests(unittest.TestCase):
                 self.assertEqual((self.conf / "refresh.age").read_text(), "to:age1test:newrefresh\n")
                 self.assert_fails("in a terminal", "api", "user")
         self.assertEqual(self.log("gh.log").count("api user"), 1)  # the login's own check
+        # A whole number written with a decimal point is still a whole number.
+        decimal = '{"access_token":"access123","refresh_token":"newrefresh","expires_in":28800.0}'
+        result = self.run_wrapper("api", "user", tty=True, REFRESH_RESPONSE=decimal)
+        self.assertEqual(result.stdout.strip(), "access123", result.stderr)
+        self.assertEqual((self.state / "cache").read_text().splitlines()[1], "access123")
 
     @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_concurrent_refreshes_send_one_request(self):
@@ -317,15 +347,17 @@ class WrapperTests(unittest.TestCase):
                        "loginrefresh", "newrefresh", "access123"):
             self.assertNotIn(secret, environments)
 
-    def test_real_gh_is_found_on_path_without_globbing(self):
+    def test_real_gh_is_found_on_path_without_globbing_or_the_current_directory(self):
         real = self.root / "real"
         trap = self.root / "trap/sub"
         real.mkdir()
         trap.mkdir(parents=True)
         self.script("gh", "echo real", real)
         self.script("gh", "echo trap", trap)
-        path = f"{self.root}/trap/*:{real}:{self.env['PATH']}"
-        self.assertEqual(self.run_wrapper("--version", GH_REAL="", PATH=path).stdout.strip(), "real")
+        # A pattern that matches the trap, then an empty entry, with the trap as current directory.
+        path = f"{self.root}/trap/*::{real}:{self.env['PATH']}"
+        result = self.run_wrapper("--version", cwd=trap, GH_REAL="", PATH=path)
+        self.assertEqual(result.stdout.strip(), "real")
 
     def test_refresh_needs_a_terminal(self):
         self.login()
@@ -337,6 +369,9 @@ class WrapperTests(unittest.TestCase):
     def test_token_from_older_wrapper_needs_login(self):
         (self.conf / "refresh.age").write_text("fido:oldrefresh\n")
         self.assert_fails("older gh-age", "api", "user", tty=True)
+        result = self.run_wrapper("pr", "--help")
+        self.assertEqual(result.stdout.strip(), "no-token")
+        self.assertIn("Run: gh age-login", result.stderr)
         self.assertEqual(self.touches(), 0)
 
     def test_runtime_permissions_and_symlink(self):
@@ -367,7 +402,8 @@ class WrapperTests(unittest.TestCase):
     def test_logout_removes_token_files(self):
         self.login()
         # Staged files, and the cache files of older versions.
-        staged = (self.state / "cache.tmp", self.state / "access", self.state / "expires_at",
+        staged = (self.state / "cache.tmp", self.state / "access", self.state / "access.tmp",
+                  self.state / "expires_at", self.state / "expires_at.tmp",
                   self.conf / "refresh.age.tmp", self.conf / "key.age.tmp")
         for path in staged:
             path.write_text("staged")

@@ -46,8 +46,18 @@ die() { echo "gh-age: $*" >&2; exit 1; }
 
 # Print one field of a GitHub response ($1: the response, $2: the field), or
 # fail if it is not a non-empty string or a positive whole number of seconds.
+# floor prints 28800.0 as 28800, and the bound keeps it in plain digits, as
+# shell arithmetic needs.
 string_field() { printf '%s' "$1" | jq -er ".$2 | select(type == \"string\" and length > 0)"; }
-seconds_field() { printf '%s' "$1" | jq -er ".$2 | select(type == \"number\" and floor == . and . > 0)"; }
+seconds_field() { printf '%s' "$1" | jq -er ".$2 | select(type == \"number\" and floor == . and . > 0 and . < 1e9) | floor"; }
+
+# Check the tools before GitHub is contacted: a refresh that cannot read the
+# response has already used up the stored refresh token.
+need_tools() {
+  for tool in age age-keygen curl jq; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool not found; see step 1 of the setup guide"
+  done
+}
 
 # POST to one of GitHub's OAuth endpoints ($1: its path; curl options follow).
 # -q, first: a ~/.curlrc could otherwise trace the request, tokens included.
@@ -110,7 +120,9 @@ state_mode=${state_info#* }
 if [ -z "$GH_REAL" ]; then
   old_ifs=$IFS; IFS=:; set -f # split PATH on colons only, without globbing
   for d in $PATH; do
-    [ -n "$d" ] || d=. # an empty entry is the current directory
+    # An empty entry means the current directory to a shell. Not here: a gh
+    # file in whatever directory you are in must not be handed the token.
+    [ -n "$d" ] || continue
     if [ -f "$d/gh" ] && [ -x "$d/gh" ] && ! [ "$d/gh" -ef "$0" ]; then
       GH_REAL="$d/gh"; break
     fi
@@ -151,28 +163,35 @@ esac
 
 # The cache is one file replaced atomically, the expiry on its first line and
 # the access token on its second, so a reader always sees a matching pair.
-# access and expires_at are what older versions left behind.
-clear_cache() { rm -f "$STATE/cache" "$STATE/cache.tmp" "$STATE/access" "$STATE/expires_at"; }
+# The access and expires_at files are what older versions left behind.
+clear_cache() {
+  rm -f "$STATE/cache" "$STATE/cache.tmp" \
+    "$STATE/access" "$STATE/access.tmp" "$STATE/expires_at" "$STATE/expires_at.tmp"
+}
 write_cache() { # $1: expiry in epoch seconds; access token line on stdin
   { printf '%s\n' "$1"; cat; } >"$STATE/cache.tmp" && mv "$STATE/cache.tmp" "$STATE/cache"
 }
 forget_login() { rm -f "$REFRESH" "$REFRESH.tmp" "$KEY" "$KEY.tmp"; clear_cache; }
-can_refresh() { [ -f "$REFRESH" ] && [ -f "$KEY" ] && [ -t 0 ] && [ -t 2 ]; }
 
 # Only a FIDO2 identity ties the stored tokens to the YubiKey: a native age key
 # in this file would read and write them with no verification at all.
-check_identity() {
-  [ -s "$IDENTITY" ] || die "missing $IDENTITY (age-plugin-fido2prf identity)"
+fido2_identity() { # true if the identity file holds FIDO2 identities and nothing else
+  [ -s "$IDENTITY" ] || return 1
   found=0
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       '' | '#'*) ;;
       AGE-PLUGIN-FIDO2PRF-1*) found=1 ;;
-      *) found=0; break ;;
+      *) return 1 ;;
     esac
   done <"$IDENTITY"
-  [ "$found" -eq 1 ] || die "$IDENTITY is not an age-plugin-fido2prf identity"
+  [ "$found" -eq 1 ]
 }
+check_identity() {
+  [ -s "$IDENTITY" ] || die "missing $IDENTITY (age-plugin-fido2prf identity)"
+  fido2_identity || die "$IDENTITY is not an age-plugin-fido2prf identity"
+}
+can_refresh() { [ -f "$REFRESH" ] && [ -f "$KEY" ] && [ -t 0 ] && [ -t 2 ] && fido2_identity; }
 
 # Print the cached access token if it is valid for at least five more minutes.
 cached_token() {
@@ -203,6 +222,8 @@ esac
 if [ "$tokenless" -eq 1 ]; then
   if token=$(cached_token); then
     export GH_TOKEN="$token"
+  elif [ -f "$REFRESH" ] && [ ! -f "$KEY" ]; then
+    echo "gh-age: the stored login is from an older gh-age; running gh without a token. Run: gh age-login" >&2
   elif [ -f "$REFRESH" ]; then
     echo "gh-age: token expired; running gh without one. To refresh it, run 'gh api user' in a terminal" >&2
   fi
@@ -210,9 +231,9 @@ if [ "$tokenless" -eq 1 ]; then
 fi
 
 # Serialise token work: GitHub rotates the refresh token on every use, so two
-# concurrent refreshes would burn it.
-exec 9>"$STATE/lock"
-flock 9
+# concurrent refreshes would burn it. Reading a valid cached token needs no
+# lock, so a login in another terminal does not hold up every other command.
+lock() { exec 9>"$STATE/lock"; flock 9; }
 
 save_refresh() { # $1: recipient of the per-login key; token on stdin. No YubiKey needed.
   rm -f "$REFRESH.tmp"
@@ -221,11 +242,14 @@ save_refresh() { # $1: recipient of the per-login key; token on stdin. No YubiKe
 
 access_token() {
   if cached_token; then return; fi
+  lock
+  if cached_token; then return; fi # refreshed while this waited for the lock
 
   [ -f "$REFRESH" ] || die "no stored refresh token; run: gh age-login"
   [ -f "$KEY" ] || die "the stored refresh token was saved by an older gh-age; run: gh age-login"
   [ -t 0 ] && [ -t 2 ] || die "token expired; run 'gh api user' in a terminal"
   check_identity
+  need_tools
   echo "gh-age: refreshing GitHub token (YubiKey PIN/touch may be needed)" >&2
 
   # Do not contact GitHub if decryption fails. Keep secrets off the command line.
@@ -277,12 +301,13 @@ case "${1:-}" in
       case "$2" in *[!a-zA-Z0-9_:,.-]*|'') die "invalid scopes";; esac
       scopes="$scopes $(printf '%s' "$2" | tr ',' ' ')"
     fi
+    lock
+    need_tools
     # Wrap a fresh key before GitHub issues anything: no YubiKey, no login.
-    command -v age-keygen >/dev/null 2>&1 || die "age-keygen not found; it is installed with age"
     key=$(age-keygen 2>/dev/null) || die "could not generate a login key"
     recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not generate a login key"
     echo "gh-age: verify with your YubiKey (PIN/touch) to protect this login" >&2
-    rm -f "$KEY.tmp"
+    rm -f "$KEY.tmp" || die "could not remove $KEY.tmp"
     printf '%s\n' "$key" | age -e -i "$IDENTITY" -o "$KEY.tmp" || die "could not encrypt the login key"
     unset key
     code_response=$(github_post device/code --data-urlencode "scope=$scopes") ||
@@ -318,8 +343,7 @@ case "${1:-}" in
     issued_before=$((deadline - lifetime))
     # Drop the previous login's access token before replacing its files: an
     # interruption must not leave it cached beside the new login.
-    clear_cache
-    if ! { printf '%s\n' "$tok" | save_refresh "$recipient" && mv "$KEY.tmp" "$KEY"; }; then
+    if ! { clear_cache && printf '%s\n' "$tok" | save_refresh "$recipient" && mv "$KEY.tmp" "$KEY"; }; then
       die "could not store the refresh token; revoke GitHub CLI at https://github.com/settings/applications"
     fi
     unset tok resp
@@ -332,6 +356,7 @@ case "${1:-}" in
     ;;
   age-logout)
     [ "$#" -eq 1 ] || die "usage: gh age-logout"
+    lock
     forget_login
     echo "gh-age: local tokens deleted. To revoke them on GitHub, remove" >&2
     echo "gh-age: GitHub CLI at https://github.com/settings/applications" >&2
@@ -339,7 +364,6 @@ case "${1:-}" in
     ;;
 esac
 
-token=$(access_token)
-exec 9>&- # release the lock so long-running gh commands don't block others
+token=$(access_token) # in a subshell: a lock it takes ends with it, before gh runs
 export GH_TOKEN="$token"
 exec "$GH_REAL" "$@"
