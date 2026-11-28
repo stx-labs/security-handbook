@@ -101,7 +101,6 @@ case "${1:-}" in
   "" | -h | --help | help | --version | version | completion | __complete | __completeNoDesc)
     exec "$GH_REAL" "$@" ;;
   auth)
-    # Checked before any help handling: -h is --hostname for these commands.
     case "${2:-}" in
       login) die "use 'gh age-login' instead of 'gh auth login'" ;;
       logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
@@ -110,6 +109,7 @@ case "${1:-}" in
 esac
 
 clear_cache() { rm -f "$STATE/access" "$STATE/access.tmp" "$STATE/expires_at" "$STATE/expires_at.tmp"; }
+forget_login() { rm -f "$REFRESH" "$REFRESH.tmp" "$KEY" "$KEY.tmp"; clear_cache; }
 
 # Print the cached access token if it is valid for at least five more minutes.
 # Safe without the lock: writers replace the token before its expiry, so a
@@ -122,18 +122,15 @@ cached_token() {
   cat "$STATE/access" 2>/dev/null
 }
 
-# A help flag needs no token, but -h/--help can also be an option's value
-# (gh pr create --title --help), and telling the two apart takes gh's own flag
-# tables. Don't guess: pass the cached token if there is one, and never ask for
-# the YubiKey. A real command then still works, and help never prompts. With no
-# cached token, a real command fails in gh as unauthenticated. -- ends options.
+# --help needs no token, but it can also be an option's value (gh pr create
+# --title --help), and telling the two apart takes gh's own flag tables. Don't
+# guess: pass the cached token if there is one, and never ask for the YubiKey.
+# -h is not counted: gh also uses it for --hostname, --host and --homepage.
 help=0
 for arg in "$@"; do
-  [ "$arg" != -- ] || break
   case "$arg" in
-    --help) help=1 ;;
-    # gh uses -h for --hostname, --host and --homepage in these groups.
-    -h) case "$1" in auth | config | repo) ;; *) help=1 ;; esac ;;
+    --) break ;;
+    --help) help=1; break ;;
   esac
 done
 if [ "$help" -eq 1 ]; then
@@ -159,9 +156,7 @@ access_token() {
   [ -t 0 ] && [ -t 2 ] || die "token expired; run 'gh api user' in a terminal"
   echo "gh-age: refreshing GitHub token (YubiKey PIN/touch may be needed)" >&2
 
-  # The one verification: unwrap the per-login key. It decrypts the refresh
-  # token, and its recipient encrypts the rotated one. Do not contact GitHub if
-  # decryption fails. Keep secrets off the command line.
+  # Do not contact GitHub if decryption fails. Keep secrets off the command line.
   key=$(age -d -i "$IDENTITY" "$KEY") || die "could not decrypt the login key"
   recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not read the login key"
   old_refresh=$(printf '%s\n' "$key" | age -d -i - "$REFRESH") || die "could not decrypt refresh token"
@@ -184,13 +179,11 @@ gh-age: if the refresh token was revoked or expired, run: gh age-login"
   # Save the rotated refresh token first: the old one is now dead.
   new_refresh=$(printf '%s' "$resp" | jq -r '.refresh_token // empty')
   if [ -z "$new_refresh" ]; then
-    rm -f "$REFRESH" "$REFRESH.tmp"
-    clear_cache
+    forget_login
     die "refresh response did not contain a new refresh token; run: gh age-login"
   fi
   if ! printf '%s\n' "$new_refresh" | save_refresh "$recipient"; then
-    rm -f "$REFRESH" "$REFRESH.tmp"
-    clear_cache
+    forget_login
     die "could not save the rotated refresh token; run: gh age-login"
   fi
   unset new_refresh
@@ -213,8 +206,7 @@ case "${1:-}" in
       case "$2" in *[!a-zA-Z0-9_:,.-]*|'') die "invalid scopes";; esac
       scopes="$scopes $(printf '%s' "$2" | tr ',' ' ')"
     fi
-    # A fresh key for this login. Wrapping it is the login's one verification,
-    # done before GitHub issues anything: without the YubiKey, login stops here.
+    # Wrap a fresh key before GitHub issues anything: no YubiKey, no login.
     key=$(age-keygen 2>/dev/null) || die "could not generate a login key"
     recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not generate a login key"
     echo "gh-age: verify with your YubiKey (PIN/touch) to protect this login" >&2
@@ -268,8 +260,7 @@ case "${1:-}" in
     exit 0
     ;;
   age-logout)
-    rm -f "$REFRESH" "$REFRESH.tmp" "$KEY" "$KEY.tmp"
-    clear_cache
+    forget_login
     echo "gh-age: local tokens deleted. To revoke them on GitHub, remove" >&2
     echo "gh-age: GitHub CLI at https://github.com/settings/applications" >&2
     exit 0

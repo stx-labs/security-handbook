@@ -20,9 +20,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test the gh wrapper
-        run: python3 -m unittest discover -s tests -v
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: Test the gh wrapper
+        # age comes from the flake's pinned nixpkgs, so the real-age test runs.
+        run: nix shell --inputs-from . nixpkgs#age -c python3 -m unittest discover -s tests -v
       - name: Check flake
         run: nix flake check
       - name: Build HTML and PDF

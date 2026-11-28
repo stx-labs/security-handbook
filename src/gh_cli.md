@@ -124,15 +124,14 @@ Download the [wrapper](./scripts/gh-age.sh) from this handbook, check it
 against the pinned SHA-256, and install it:
 
 ```sh
-gh_age_sha256=9e0c35f59558d94bb70623caf506614f77ef922225d101abfff3cf8025c0fd8d
+gh_age_sha256=cac999b30ee5db945906162f7e7ce79a40d1d5ed46ff24939011eecf3e82867c
 gh_age_script="$(mktemp -d)/gh-age.sh"
-if (
-  curl -fsSL -o "$gh_age_script" \
-    https://security-handbook.stackslabs.com/scripts/gh-age.sh &&
-  echo "$gh_age_sha256  $gh_age_script" | shasum -a 256 -c - &&
-  mkdir -p ~/.local/bin &&
-  install -m 755 "$gh_age_script" ~/.local/bin/gh
-); then
+if curl -fsSL -o "$gh_age_script" \
+     https://security-handbook.stackslabs.com/scripts/gh-age.sh &&
+   echo "$gh_age_sha256  $gh_age_script" | shasum -a 256 -c - &&
+   mkdir -p ~/.local/bin &&
+   install -m 755 "$gh_age_script" ~/.local/bin/gh
+then
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
   source ~/.zshrc; rehash
   whence -a gh   # ~/.local/bin/gh should appear first
@@ -146,11 +145,10 @@ To install from a local checkout of this repository instead, set
 `gh_age_script=src/scripts/gh-age.sh` and skip the `curl` line; the same check
 applies.
 
-The checksum identifies the wrapper as reviewed in this repository, where a
-test keeps it in step with the script. It catches a corrupted or outdated copy,
-and lets you audit an installed one later with `shasum -a 256 ~/.local/bin/gh`.
-It does not protect against a compromised handbook, which would also control
-these instructions.
+The checksum identifies the wrapper as reviewed in this repository. It catches
+a corrupted or outdated copy, and lets you audit an installed one later with
+`shasum -a 256 ~/.local/bin/gh`. It does not protect against a compromised
+handbook, which would also control these instructions.
 
 > GUI apps, IDEs, and coding agents that don't read `~/.zshrc` should be
   pointed to `~/.local/bin/gh`.
@@ -187,14 +185,10 @@ Verify that searching **Keychain Access** for `gh:github.com` returns nothing.
 - **Prompts:** When the access token expires, `gh` will prompt once for your
   [FIDO PIN](./hardware_security_keys.md#set-a-fido-pin) and a touch. Login
   prompts once too. Noninteractive use requires a valid cached access token.
-- **Help:** A command with `--help` or `-h` never prompts. If the access token
-  has expired, it runs without one, so a command that only looks like help (for
-  example, `--help` as an option's value) fails as unauthenticated: run `gh api
-  user` in a terminal, then retry. Under `gh auth`, `gh config` and `gh repo`,
-  where `gh` gives `-h` another meaning, only `--help` counts.
-- **Upgrading the wrapper:** After installing a newer wrapper, run `gh
-  age-login` once if it reports that the stored refresh token was saved by an
-  older version.
+- **Help:** A command with `--help` never prompts. If the access token has
+  expired, it runs without one, so `--help` given as an option's value fails as
+  unauthenticated: run `gh api user` in a terminal, then retry. `-h` gets no
+  such treatment, because `gh` also uses it for other options.
 - **Scripts:** Call `gh` (or `gh auth token`) on demand. Do not export or cache
   tokens in environment variables or files.
 - **Logging out:** Run `gh age-logout` to delete local tokens, and revoke

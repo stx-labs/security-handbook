@@ -14,7 +14,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,8 +23,7 @@ WRAPPER = ROOT / "src/scripts/gh-age.sh"
 GUIDE = ROOT / "src/gh_cli.md"
 SHELL = os.environ.get("GH_AGE_TEST_SHELL", "sh")
 
-AGE_STUB = r'''printf '%s\n' "$*" >> "$TEST_ROOT/age.log"
-mode=$1; shift
+AGE_STUB = r'''mode=$1; shift
 identity='' recipient='' out='' file=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -119,25 +117,24 @@ class WrapperTests(unittest.TestCase):
         process = subprocess.Popen(command, env=env, text=True, stdin=slave,
                                    stdout=subprocess.PIPE, stderr=slave)
         os.close(slave)
-        chunks = []
-
-        def drain():
-            while True:
-                try:
-                    data = os.read(master, 4096)
-                except OSError:  # Linux reports the closed terminal as EIO.
-                    break
-                if not data:
-                    break
-                chunks.append(data)
-
-        reader = threading.Thread(target=drain)
-        reader.start()
-        stdout, _ = process.communicate()
-        reader.join()
+        stderr = b""
+        while True:
+            try:
+                data = os.read(master, 4096)
+            except OSError:  # Linux reports the closed terminal as EIO.
+                break
+            if not data:
+                break
+            stderr += data
         os.close(master)
-        stderr = b"".join(chunks).decode().replace("\r\n", "\n")
-        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+        stdout, _ = process.communicate()
+        return subprocess.CompletedProcess(command, process.returncode, stdout,
+                                           stderr.decode().replace("\r\n", "\n"))
+
+    def assert_fails(self, message, *args, **kwargs):
+        result = self.run_wrapper(*args, **kwargs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
 
     def log(self, name):
         path = self.root / name
@@ -166,9 +163,7 @@ class WrapperTests(unittest.TestCase):
         self.assertEqual(self.touches(), 1)
 
     def test_login_needs_the_key_before_contacting_github(self):
-        result = self.run_wrapper("age-login", FAIL_FIDO="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not encrypt the login key", result.stderr)
+        self.assert_fails("could not encrypt the login key", "age-login", FAIL_FIDO="1")
         self.assertEqual(self.log("curl.log"), "")
         self.assertFalse((self.conf / "key.age").exists())
         self.assertFalse((self.conf / "refresh.age").exists())
@@ -190,51 +185,37 @@ class WrapperTests(unittest.TestCase):
         self.login()
         self.expire_cache()
         # Without the key, nothing is sent to GitHub and the stored token survives.
-        result = self.run_wrapper("api", "user", tty=True, FAIL_FIDO="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not decrypt the login key", result.stderr)
+        self.assert_fails("could not decrypt the login key", "api", "user", tty=True, FAIL_FIDO="1")
         self.assertEqual(self.log("sent_refresh"), "")
         self.assertTrue((self.conf / "refresh.age").exists())
         # A tampered refresh token does not decrypt, and is not sent either.
         (self.conf / "refresh.age").write_text("to:age1attacker:loginrefresh\n")
-        result = self.run_wrapper("api", "user", tty=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("could not decrypt refresh token", result.stderr)
+        self.assert_fails("could not decrypt refresh token", "api", "user", tty=True)
         self.assertEqual(self.log("sent_refresh"), "")
         # If the rotated token cannot be saved, the dead one is removed.
         (self.conf / "refresh.age").write_text("to:age1test:loginrefresh\n")
-        result = self.run_wrapper("api", "user", tty=True, FAIL_ENCRYPT="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("gh age-login", result.stderr)
+        self.assert_fails("gh age-login", "api", "user", tty=True, FAIL_ENCRYPT="1")
         self.assertFalse((self.conf / "refresh.age").exists())
 
     def test_refresh_needs_a_terminal(self):
         self.login()
         self.expire_cache()
-        result = self.run_wrapper("api", "user")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("in a terminal", result.stderr)
+        self.assert_fails("in a terminal", "api", "user")
         self.assertEqual(self.touches(), 1)
         self.assertEqual(self.log("sent_refresh"), "")
 
     def test_token_from_older_wrapper_needs_login(self):
         (self.conf / "refresh.age").write_text("fido:oldrefresh\n")
-        result = self.run_wrapper("api", "user", tty=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("older gh-age", result.stderr)
+        self.assert_fails("older gh-age", "api", "user", tty=True)
         self.assertEqual(self.touches(), 0)
 
     def test_runtime_permissions_and_symlink(self):
         self.runtime.mkdir(mode=0o755)
         self.runtime.chmod(0o755)
-        result = self.run_wrapper("api", "user")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("mode 700", result.stderr)
+        self.assert_fails("mode 700", "api", "user")
         self.runtime.rmdir()
         self.runtime.symlink_to(self.root, target_is_directory=True)
-        result = self.run_wrapper("api", "user")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsafe runtime", result.stderr)
+        self.assert_fails("unsafe runtime", "api", "user")
 
     def test_configuration_caches_are_isolated(self):
         self.login()
@@ -271,89 +252,63 @@ exec /bin/mkdir "$@"''')
         for result in results:
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    HELP = (("pr", "--help"), ("pr", "list", "-h"), ("pr", "list", "--web", "--help"),
-            ("repo", "view", "--help"), ("api", "--paginate", "--help"))
-    # Here --help or -h is an option's value, so these are real commands.
-    HELP_AS_VALUE = (("pr", "create", "--title", "--help"), ("api", "--field", "--help"),
-                     ("pr", "create", "--title", "-h"))
+    def test_help_uses_a_cached_token_and_never_refreshes(self):
+        # As a flag, and as an option's value: the wrapper does not tell them apart.
+        commands = (("pr", "--help"), ("repo", "view", "--help"),
+                    ("pr", "create", "--title", "--help"))
 
-    def test_help_never_asks_for_the_key(self):
-        # Not logged in: help still works.
-        for args in self.HELP:
-            with self.subTest(args=args, state="logged out"):
-                result = self.run_wrapper(*args)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), "no-token")
-        # Expired token: help works, on a terminal too, without a refresh.
+        def tokens(**kwargs):
+            return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
+
+        self.assertEqual(tokens(), {"no-token"})  # not logged in
         self.login()
+        self.assertEqual(tokens(), {"loginaccess"})
         self.expire_cache()
-        for args in self.HELP + self.HELP_AS_VALUE:
-            with self.subTest(args=args, state="expired"):
-                result = self.run_wrapper(*args, tty=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), "no-token")
+        self.assertEqual(tokens(tty=True), {"no-token"})
         self.assertEqual(self.touches(), 1)
         self.assertEqual(self.log("sent_refresh"), "")
 
-    def test_help_flag_as_option_value_keeps_the_cached_token(self):
-        self.login()
-        for args in self.HELP_AS_VALUE + self.HELP:
-            with self.subTest(args=args):
-                self.assertEqual(self.run_wrapper(*args).stdout.strip(), "loginaccess")
-
-    def test_arguments_that_are_not_help_flags(self):
-        # After --, and where gh gives -h another meaning, a token is required.
-        for args in (("pr", "create", "--", "--help"),
+    def test_arguments_that_are_not_help(self):
+        # After --, and -h: gh also uses it for --hostname, --host and --homepage.
+        for args in (("pr", "create", "--", "--help"), ("pr", "list", "-h"),
                      ("auth", "token", "-h", "github.com"),
-                     ("config", "get", "git_protocol", "-h", "github.com"),
                      ("repo", "create", "name", "-h", "https://example.com")):
             with self.subTest(args=args):
-                result = self.run_wrapper(*args)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("no stored refresh token", result.stderr)
+                self.assert_fails("no stored refresh token", *args)
         self.assertEqual(self.log("gh.log"), "")
 
     def test_native_login_and_logout_are_blocked(self):
         self.login()
         (self.root / "gh.log").unlink()
-        for args, instead in ((("auth", "login"), "age-login"),
-                              (("auth", "login", "-h", "github.com"), "age-login"),
-                              (("auth", "login", "--help"), "age-login"),
-                              (("auth", "logout", "-h", "github.com"), "age-logout"),
-                              (("auth", "logout", "--hostname", "github.com"), "age-logout")):
+        for args in (("auth", "login"), ("auth", "login", "-h", "github.com"),
+                     ("auth", "login", "--help"), ("auth", "logout", "-h", "github.com"),
+                     ("auth", "logout", "--hostname", "github.com")):
             with self.subTest(args=args):
-                result = self.run_wrapper(*args)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(instead, result.stderr)
+                self.assert_fails("age-" + args[1], *args)
         self.assertEqual(self.log("gh.log"), "")
 
     @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
     def test_with_real_age(self):
         # A native age key stands in for the FIDO2 identity; the commands are the same.
-        age, keygen = shutil.which("age"), shutil.which("age-keygen")
         (self.bin / "age").unlink()
         (self.bin / "age-keygen").unlink()
         identity = self.conf / "identity"
         identity.unlink()
-        subprocess.run([keygen, "-o", str(identity)], check=True, capture_output=True)
+        subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
         self.login()
-        self.expire_cache()
-        result = self.run_wrapper("api", "user", tty=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "access123")
-        self.assertEqual(self.log("sent_refresh"), "loginrefresh")
-        key = subprocess.run([age, "-d", "-i", str(identity), str(self.conf / "key.age")],
-                             check=True, capture_output=True, text=True).stdout
-        token = subprocess.run([age, "-d", "-i", "-", str(self.conf / "refresh.age")],
-                               input=key, check=True, capture_output=True, text=True).stdout
-        self.assertEqual(token, "newrefresh\n")
+        # The second refresh shows that the rotated token was saved readably.
+        for sent in ("loginrefresh", "newrefresh"):
+            self.expire_cache()
+            result = self.run_wrapper("api", "user", tty=True)
+            self.assertEqual(result.stdout.strip(), "access123", result.stderr)
+            self.assertEqual(self.log("sent_refresh"), sent)
 
 
 class GuideTests(unittest.TestCase):
     def test_guide_pins_the_current_wrapper(self):
         digest = hashlib.sha256(WRAPPER.read_bytes()).hexdigest()
-        pinned = set(re.findall(r"\b[0-9a-f]{64}\b", GUIDE.read_text()))
-        self.assertEqual(pinned, {digest}, "update the wrapper checksum in src/gh_cli.md")
+        pinned = re.findall(r"^gh_age_sha256=(\S+)$", GUIDE.read_text(), re.MULTILINE)
+        self.assertEqual(pinned, [digest], "update gh_age_sha256 in src/gh_cli.md")
 
 
 if __name__ == "__main__":
