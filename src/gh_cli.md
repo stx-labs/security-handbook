@@ -127,7 +127,7 @@ Download the [wrapper](./scripts/gh-age.sh) from this handbook, check it
 against the pinned SHA-256, and install it:
 
 ```sh
-gh_age_sha256=ca8f6899fd75962e8f33ba66f50c197ee8caa55ac9393236929a8a70a95309bc
+gh_age_sha256=f59c0ebd1584b889b68c57bd790dd4a76f76b3dfcf428def44500b547076f4ba
 gh_age_script="$(mktemp -d)/gh-age.sh"
 curl -fsSL -o "$gh_age_script" \
   https://security-handbook.stackslabs.com/scripts/gh-age.sh

@@ -36,10 +36,6 @@ unset GH_TOKEN GITHUB_TOKEN
 
 CONF="${GH_AGE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh-age}"
 
-# jq filters for the fields of GitHub's responses.
-nonempty='select(type == "string" and length > 0)'
-positive='select(type == "number" and floor == . and . > 0)'
-
 # gh's own OAuth app credentials. They are public, embedded in gh's source
 # (internal/authflow/flow.go), and needed for the refresh grant.
 CLIENT_ID=178c6fc778ccc68e1d6a
@@ -48,10 +44,23 @@ CLIENT_SECRET=34ddeff2b558a23d38fba8a6de74f086ede1cc0b
 umask 077
 die() { echo "gh-age: $*" >&2; exit 1; }
 
+# Print one field of a GitHub response ($1: the response, $2: the field), or
+# fail if it is not a non-empty string or a positive whole number of seconds.
+string_field() { printf '%s' "$1" | jq -er ".$2 | select(type == \"string\" and length > 0)"; }
+seconds_field() { printf '%s' "$1" | jq -er ".$2 | select(type == \"number\" and floor == . and . > 0)"; }
+
+# POST to one of GitHub's OAuth endpoints ($1: its path; curl options follow).
+# -q, first: a ~/.curlrc could otherwise trace the request, tokens included.
+github_post() {
+  path=$1; shift
+  curl -q -fsS "https://github.com/login/$path" -H 'Accept: application/json' -d "client_id=$CLIENT_ID" "$@"
+}
+
 # Use a stable private directory under the user's home, never a shared /tmp
 # name. Reject existing directories that another user could replace or access.
+os=$(uname -s)
 dir_info() {
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$os" = Darwin ]; then
     stat -f '%u %Lp' "$1"
   else
     stat -c '%u %a' "$1"
@@ -121,17 +130,12 @@ for arg in "$@"; do
     --) [ "$after_flag" -eq 1 ] || break ;; # after a flag, it may be its value
     -*) after_flag=1; continue ;;
     *)
-      if [ "$cmd" = auth ]; then
-        case "$arg" in
-          login) die "use 'gh age-login' instead of 'gh auth login'" ;;
-          logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
-        esac
-        [ "$after_flag" -eq 1 ] || break # another auth subcommand
-      elif [ "$arg" = auth ]; then
-        cmd=auth
-      elif [ "$after_flag" -eq 0 ]; then
-        break # some other command
-      fi
+      case "$cmd:$arg" in
+        auth:login) die "use 'gh age-login' instead of 'gh auth login'" ;;
+        auth:logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
+        :auth) cmd=auth ;;
+        *) [ "$after_flag" -eq 1 ] || break ;; # some other command or subcommand
+      esac
       ;;
   esac
   after_flag=0
@@ -230,12 +234,8 @@ access_token() {
   old_refresh=$(printf '%s\n' "$key" | age -d -i - "$REFRESH") || die "could not decrypt refresh token; run: gh age-login"
   unset key
   now=$(date +%s)
-  # -q, first: a ~/.curlrc could otherwise trace the request, token included.
-  resp=$(printf '%s' "$old_refresh" | curl -q -fsS https://github.com/login/oauth/access_token \
-      -H 'Accept: application/json' \
-      -d grant_type=refresh_token \
-      -d client_id="$CLIENT_ID" \
-      -d client_secret="$CLIENT_SECRET" \
+  resp=$(printf '%s' "$old_refresh" | github_post oauth/access_token \
+      -d grant_type=refresh_token -d client_secret="$CLIENT_SECRET" \
       --data-urlencode 'refresh_token@-') ||
     die "refresh request failed; try again, and if it keeps failing run: gh age-login"
   unset old_refresh
@@ -249,7 +249,7 @@ gh-age: if the refresh token was revoked or expired, run: gh age-login"
 
   # Save the rotated refresh token first: the old one is now dead. set -e must
   # not end the script inside forget_login, before it says what to do.
-  if ! new_refresh=$(printf '%s' "$resp" | jq -er ".refresh_token | $nonempty"); then
+  if ! new_refresh=$(string_field "$resp" refresh_token); then
     forget_login || :
     die "refresh response did not contain a new refresh token; run: gh age-login"
   fi
@@ -259,8 +259,7 @@ gh-age: if the refresh token was revoked or expired, run: gh age-login"
   fi
   unset new_refresh
 
-  if ! { access=$(printf '%s' "$resp" | jq -er ".access_token | $nonempty") &&
-    expires_in=$(printf '%s' "$resp" | jq -er ".expires_in | $positive"); }; then
+  if ! { access=$(string_field "$resp" access_token) && expires_in=$(seconds_field "$resp" expires_in); }; then
     die "refresh response had no usable access token; run the command again"
   fi
   unset resp
@@ -286,13 +285,12 @@ case "${1:-}" in
     rm -f "$KEY.tmp"
     printf '%s\n' "$key" | age -e -i "$IDENTITY" -o "$KEY.tmp" || die "could not encrypt the login key"
     unset key
-    code_response=$(curl -q -fsS https://github.com/login/device/code \
-      -H 'Accept: application/json' -d "client_id=$CLIENT_ID" \
-      --data-urlencode "scope=$scopes") || die "could not start GitHub device authorization"
-    device_code=$(printf '%s' "$code_response" | jq -er ".device_code | $nonempty") || die "invalid device authorization response"
-    user_code=$(printf '%s' "$code_response" | jq -er ".user_code | $nonempty") || die "invalid device authorization response"
-    interval=$(printf '%s' "$code_response" | jq -er ".interval | $positive") || die "invalid device polling interval"
-    lifetime=$(printf '%s' "$code_response" | jq -er ".expires_in | $positive") || die "invalid device code expiry"
+    code_response=$(github_post device/code --data-urlencode "scope=$scopes") ||
+      die "could not start GitHub device authorization"
+    device_code=$(string_field "$code_response" device_code) || die "invalid device authorization response"
+    user_code=$(string_field "$code_response" user_code) || die "invalid device authorization response"
+    interval=$(seconds_field "$code_response" interval) || die "invalid device polling interval"
+    lifetime=$(seconds_field "$code_response" expires_in) || die "invalid device code expiry"
     deadline=$(($(date +%s) + lifetime))
     unset code_response
     echo "gh-age: open https://github.com/login/device and enter code $user_code" >&2
@@ -300,8 +298,7 @@ case "${1:-}" in
     while :; do
       [ "$(date +%s)" -lt "$deadline" ] || die "device authorization expired; run: gh age-login"
       sleep "$interval"
-      resp=$(printf '%s' "$device_code" | curl -q -fsS https://github.com/login/oauth/access_token \
-        -H 'Accept: application/json' -d "client_id=$CLIENT_ID" \
+      resp=$(printf '%s' "$device_code" | github_post oauth/access_token \
         -d 'grant_type=urn:ietf:params:oauth:grant-type:device_code' \
         --data-urlencode 'device_code@-') || die "device authorization request failed"
       error=$(printf '%s' "$resp" | jq -r '.error // empty') || die "invalid authorization response"
@@ -313,10 +310,10 @@ case "${1:-}" in
       esac
     done
     unset device_code user_code
-    tok=$(printf '%s' "$resp" | jq -er ".refresh_token | $nonempty") ||
+    tok=$(string_field "$resp" refresh_token) ||
       die "GitHub did not issue a refreshable token. Revoke GitHub CLI at https://github.com/settings/applications"
-    access=$(printf '%s' "$resp" | jq -er ".access_token | $nonempty") || die "authorization response has no access token"
-    expires_in=$(printf '%s' "$resp" | jq -er ".expires_in | $positive") || die "authorization response has no valid expiry"
+    access=$(string_field "$resp" access_token) || die "authorization response has no access token"
+    expires_in=$(seconds_field "$resp" expires_in) || die "authorization response has no valid expiry"
     # Anchor the cached expiry before the token was issued.
     issued_before=$((deadline - lifetime))
     # Drop the previous login's access token before replacing its files: an

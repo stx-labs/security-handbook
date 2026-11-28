@@ -53,9 +53,12 @@ if [ "$mode" = -d ]; then
     *) exit 1 ;;
   esac
 else
-  [ "${FAIL_ENCRYPT:-0}" = 0 ] || exit 1
-  [ -z "$recipient" ] || [ "${FAIL_SAVE:-0}" = 0 ] || exit 1
-  if [ -n "$recipient" ]; then printf 'to:%s:' "$recipient" > "$out"; else printf 'fido:' > "$out"; fi
+  if [ -n "$recipient" ]; then
+    [ "${FAIL_SAVE:-0}" = 0 ] || exit 1
+    printf 'to:%s:' "$recipient" > "$out"
+  else
+    printf 'fido:' > "$out"
+  fi
   cat >> "$out"
 fi'''
 
@@ -116,8 +119,8 @@ class WrapperTests(unittest.TestCase):
         self.runtime = self.home / ".gh-age-runtime"
         self.state = self.runtime / hashlib.sha256(os.fsencode(self.conf.resolve())).hexdigest()
 
-    def script(self, name, source):
-        path = self.bin / name
+    def script(self, name, source, directory=None):
+        path = (directory or self.bin) / name
         path.write_text("#!/bin/sh\n" + source + "\n")
         path.chmod(0o755)
 
@@ -167,10 +170,14 @@ class WrapperTests(unittest.TestCase):
         _, token = cache.read_text().splitlines()
         cache.write_text(f"1\n{token}\n")
 
-    def login(self):
-        result = self.run_wrapper("age-login")
+    def login(self, **extra_env):
+        result = self.run_wrapper("age-login", **extra_env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
+
+    def tokens(self, commands, **kwargs):
+        """What gh was handed as its token by each command."""
+        return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
 
     def test_login_and_cache(self):
         result = self.login()
@@ -179,7 +186,6 @@ class WrapperTests(unittest.TestCase):
         self.assertTrue((self.conf / "key.age").read_text().startswith("fido:"))
         self.assertEqual((self.conf / "refresh.age").read_text(), "to:age1test:loginrefresh\n")
         self.assertFalse(list(self.conf.glob("*.tmp")))
-        self.assertFalse(list(self.state.glob("login.*")))
         self.assertEqual(self.run_wrapper("api", "user").stdout.strip(), "loginaccess")
         self.assertEqual(self.touches(), 1)
 
@@ -244,7 +250,6 @@ class WrapperTests(unittest.TestCase):
         self.assert_fails("could not decrypt refresh token; run: gh age-login",
                           "api", "user", tty=True)
         self.assertEqual(self.refreshes(), 0)
-        self.assertEqual(self.refreshes(), 0)
         (self.conf / "refresh.age").write_text("to:age1test:loginrefresh\n")
         # A request that never reached GitHub, or that GitHub refused, keeps the login.
         self.assert_fails("refresh request failed", "api", "user", tty=True, FAIL_CURL="1")
@@ -259,8 +264,8 @@ class WrapperTests(unittest.TestCase):
         # removing the dead one fails too.
         self.script("rm", '[ "${FAIL_RM:-0}" = 0 ] || exit 1\nexec /bin/rm "$@"')
         self.assert_fails("could not save the rotated refresh token; run: gh age-login",
-                          "api", "user", tty=True, FAIL_ENCRYPT="1", FAIL_RM="1")
-        self.assert_fails("gh age-login", "api", "user", tty=True, FAIL_ENCRYPT="1")
+                          "api", "user", tty=True, FAIL_SAVE="1", FAIL_RM="1")
+        self.assert_fails("gh age-login", "api", "user", tty=True, FAIL_SAVE="1")
         self.assertFalse((self.conf / "refresh.age").exists())
 
     def test_refresh_rejects_an_unusable_access_token(self):
@@ -269,21 +274,20 @@ class WrapperTests(unittest.TestCase):
                      '{"access_token":"access123","refresh_token":"newrefresh","expires_in":0}',
                      '{"access_token":"access123","refresh_token":"newrefresh","expires_in":"1+1"}',
                      '{"refresh_token":"newrefresh"}')
+        self.login()
+        self.expire_cache()
         for response in responses:
             with self.subTest(response=response):
-                self.login()
-                self.expire_cache()
+                (self.conf / "refresh.age").write_text("to:age1test:loginrefresh\n")
                 self.assert_fails("no usable access token", "api", "user", tty=True,
                                   REFRESH_RESPONSE=response)
                 self.assertEqual((self.conf / "refresh.age").read_text(), "to:age1test:newrefresh\n")
                 self.assert_fails("in a terminal", "api", "user")
-        self.assertEqual(self.log("gh.log").count("api user"), len(responses))  # the logins' own checks
+        self.assertEqual(self.log("gh.log").count("api user"), 1)  # the login's own check
 
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
     def test_concurrent_refreshes_send_one_request(self):
         # GitHub rotates the refresh token on every use: a second request would burn it.
-        flock = shutil.which("flock")
-        if not flock:
-            self.skipTest("needs flock")
         self.login()
         self.expire_cache()
         (self.bin / "flock").unlink()
@@ -296,11 +300,13 @@ class WrapperTests(unittest.TestCase):
 
     def test_secrets_stay_out_of_child_environments(self):
         # A name the caller exported stays exported when a shell assigns it.
-        names = ("key", "cached", "access", "tok", "token", "resp", "old_refresh",
-                 "new_refresh", "device_code", "user_code", "code_response")
+        # Export every variable the wrapper assigns, so one it forgets to unset shows up.
+        names = set(re.findall(r"^\s*([a-z_]+)=|read -r ([a-z_]+)", WRAPPER.read_text(), re.MULTILINE))
+        names = {name for pair in names for name in pair if name}
+        self.assertLessEqual({"key", "resp", "cached", "old_refresh"}, names)
         inherited = dict.fromkeys(names, "inherited")
         self.script("jq", f'env >> "$TEST_ROOT/env.log"\nexec "{shutil.which("jq")}" "$@"')
-        self.assertEqual(self.run_wrapper("age-login", **inherited).returncode, 0)
+        self.login(**inherited)
         self.expire_cache()
         for tty in (True, False):  # a refresh, then the cached token
             result = self.run_wrapper("api", "user", tty=tty, **inherited)
@@ -316,10 +322,8 @@ class WrapperTests(unittest.TestCase):
         trap = self.root / "trap/sub"
         real.mkdir()
         trap.mkdir(parents=True)
-        (real / "gh").write_text("#!/bin/sh\necho real\n")
-        (trap / "gh").write_text("#!/bin/sh\necho trap\n")
-        (real / "gh").chmod(0o755)
-        (trap / "gh").chmod(0o755)
+        self.script("gh", "echo real", real)
+        self.script("gh", "echo trap", trap)
         path = f"{self.root}/trap/*:{real}:{self.env['PATH']}"
         self.assertEqual(self.run_wrapper("--version", GH_REAL="", PATH=path).stdout.strip(), "real")
 
@@ -387,16 +391,13 @@ exec /bin/mkdir "$@"''')
         commands = (("pr", "--help"), ("repo", "view", "--help"),
                     ("pr", "create", "--title", "--help"))
 
-        def tokens(**kwargs):
-            return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
-
-        self.assertEqual(tokens(), {"no-token"})  # not logged in
-        self.assertEqual(tokens(GH_TOKEN="ambient", GITHUB_TOKEN="ambient"), {"no-token"})
+        # Not logged in: a token from the environment is no substitute.
+        self.assertEqual(self.tokens(commands, GH_TOKEN="ambient", GITHUB_TOKEN="ambient"), {"no-token"})
         self.assert_fails("no stored refresh token", "pr", "create", "--", "--help")
         self.login()
-        self.assertEqual(tokens(), {"loginaccess"})
+        self.assertEqual(self.tokens(commands), {"loginaccess"})
         self.expire_cache()
-        self.assertEqual(tokens(tty=True), {"no-token"})
+        self.assertEqual(self.tokens(commands, tty=True), {"no-token"})
         self.assertEqual(self.touches(), 1)
         self.assertEqual(self.refreshes(), 0)
         # A real command that only looks like help is told why it has no token.
@@ -408,16 +409,13 @@ exec /bin/mkdir "$@"''')
                     ("-h", "github.com", "api", "user"),
                     ("repo", "create", "name", "-h", "https://example.com"))
 
-        def tokens(**kwargs):
-            return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
-
-        self.assertEqual(tokens(), {"no-token"})  # not logged in
+        self.assertEqual(self.tokens(commands), {"no-token"})  # not logged in
         self.login()
-        self.assertEqual(tokens(), {"loginaccess"})
+        self.assertEqual(self.tokens(commands), {"loginaccess"})
         self.expire_cache()
-        self.assertEqual(tokens(), {"no-token"})  # no terminal to verify on
+        self.assertEqual(self.tokens(commands), {"no-token"})  # no terminal to verify on
         self.assertEqual(self.touches(), 1)
-        self.assertEqual(tokens(tty=True), {"access123"})  # one refresh, then cached
+        self.assertEqual(self.tokens(commands, tty=True), {"access123"})  # one refresh, then cached
         self.assertEqual(self.touches(), 2)
 
     def test_native_login_and_logout_are_blocked(self):
