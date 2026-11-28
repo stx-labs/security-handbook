@@ -127,7 +127,7 @@ Download the [wrapper](./scripts/gh-age.sh) from this handbook, check it
 against the pinned SHA-256, and install it:
 
 ```sh
-gh_age_sha256=d64c19acecbc3a9b86ef937ccf1a9776e0a32d7beb96148f358732d74523881a
+gh_age_sha256=ca8f6899fd75962e8f33ba66f50c197ee8caa55ac9393236929a8a70a95309bc
 gh_age_script="$(mktemp -d)/gh-age.sh"
 curl -fsSL -o "$gh_age_script" \
   https://security-handbook.stackslabs.com/scripts/gh-age.sh
@@ -135,7 +135,7 @@ if echo "$gh_age_sha256  $gh_age_script" | shasum -a 256 -c - &&
    mkdir -p ~/.local/bin &&
    install -m 755 "$gh_age_script" ~/.local/bin/gh
 then
-  grep -qsF '$HOME/.local/bin:$PATH' ~/.zshrc ||
+  grep -qsxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.zshrc ||
     echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
   source ~/.zshrc; rehash
   whence -a gh   # ~/.local/bin/gh should appear first
@@ -162,15 +162,23 @@ handbook, which would also control these instructions.
 ```sh
 gh_age_dir="${GH_AGE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh-age}"
 mkdir -p "$gh_age_dir"
-umask 077
-age-plugin-fido2prf -generate age-encryption.org > "$gh_age_dir/identity"
+if [ -e "$gh_age_dir/identity" ]; then
+  echo 'An identity already exists; it was left untouched.' >&2
+elif (umask 077
+  age-plugin-fido2prf -generate age-encryption.org > "$gh_age_dir/identity.tmp"
+); then
+  mv "$gh_age_dir/identity.tmp" "$gh_age_dir/identity"
+else
+  echo 'Identity generation failed.' >&2
+fi
 ```
 
 Insert only the intended YubiKey, then enter its FIDO PIN and touch it when
 prompted. Check that the file begins with `AGE-PLUGIN-FIDO2PRF-1`; the wrapper
 refuses any other kind of identity. The identity
 is tied to that YubiKey; it does not work with your backup key. If generation
-fails, remove the incomplete identity file and retry.
+fails, run the block again. An existing identity is never overwritten: to
+replace one, delete it first, then log in again.
 
 ### 6. Log in and verify
 
@@ -200,6 +208,10 @@ Verify that searching **Keychain Access** for `gh:github.com` returns nothing.
   replaces the encryption key.
 - **Scripts:** Call `gh` (or `gh auth token`) on demand. Do not export or cache
   tokens in environment variables or files.
+- **Native login:** The wrapper refuses `gh auth login` and `gh auth logout`
+  so that you don't run them out of habit. It is a reminder, not a barrier: a
+  `gh` alias or the real binary still reaches them, so don't use either for
+  that.
 - **Logging out:** Run `gh age-logout` to delete local tokens, and revoke
   **GitHub CLI** at [github.com/settings/applications][github-applications] to invalidate them
   on GitHub.

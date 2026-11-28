@@ -3,7 +3,8 @@
 The `age` stub models the two layers the wrapper relies on: files encrypted to
 the FIDO2 identity ("fido:...") and files encrypted to the per-login key
 ("to:<recipient>:..."). Every use of the FIDO2 identity is one verification on
-a real YubiKey, and is counted in `touches`.
+a real YubiKey, and is counted in `touches`. Each stub records the environment
+it was given in `env.log`.
 
 Run with GH_AGE_TEST_SHELL=dash to check another POSIX shell.
 """
@@ -23,7 +24,8 @@ WRAPPER = ROOT / "src/scripts/gh-age.sh"
 GUIDE = ROOT / "src/gh_cli.md"
 SHELL = os.environ.get("GH_AGE_TEST_SHELL", "sh")
 
-AGE_STUB = r'''mode=$1; shift
+AGE_STUB = r'''env >> "$TEST_ROOT/env.log"
+mode=$1; shift
 identity='' recipient='' out='' file=''
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -52,26 +54,39 @@ if [ "$mode" = -d ]; then
   esac
 else
   [ "${FAIL_ENCRYPT:-0}" = 0 ] || exit 1
+  [ -z "$recipient" ] || [ "${FAIL_SAVE:-0}" = 0 ] || exit 1
   if [ -n "$recipient" ]; then printf 'to:%s:' "$recipient" > "$out"; else printf 'fido:' > "$out"; fi
   cat >> "$out"
 fi'''
 
-AGE_KEYGEN_STUB = r'''if [ "${1:-}" = -y ]; then
+AGE_KEYGEN_STUB = r'''env >> "$TEST_ROOT/env.log"
+if [ "${1:-}" = -y ]; then
   grep -q '^AGE-SECRET-KEY-1TEST$' || exit 1
   echo age1test
 else
   printf '%s\n' '# public key: age1test' 'AGE-SECRET-KEY-1TEST'
 fi'''
 
-CURL_STUB = r'''printf '%s\n' "$*" >> "$TEST_ROOT/curl.log"
+CURL_STUB = r'''env >> "$TEST_ROOT/env.log"
+printf '%s\n' "$*" >> "$TEST_ROOT/curl.log"
+[ "$1" = -q ] || { echo "curl must be told to ignore ~/.curlrc" >&2; exit 2; }
+[ "${FAIL_CURL:-0}" = 0 ] || exit 22
 case "$*" in
   *login/device/code*) printf '%s' '{"device_code":"secretcode","user_code":"TEST-CODE","interval":1,"expires_in":600}' ;;
   *device_code@-*) cat >/dev/null; printf '%s' '{"access_token":"loginaccess","refresh_token":"loginrefresh","expires_in":28800}' ;;
-  *refresh_token@-*) cat > "$TEST_ROOT/sent_refresh"; printf '%s' '{"access_token":"access123","refresh_token":"newrefresh","expires_in":28800}' ;;
+  *refresh_token@-*)
+    cat > "$TEST_ROOT/sent_refresh"
+    [ "${SLOW_REFRESH:-0}" = 0 ] || /bin/sleep 0.3
+    if [ -n "${REFRESH_RESPONSE:-}" ]; then
+      printf '%s' "$REFRESH_RESPONSE"
+    else
+      printf '%s' '{"access_token":"access123","refresh_token":"newrefresh","expires_in":28800}'
+    fi ;;
   *) exit 1 ;;
 esac'''
 
-REAL_GH_STUB = r'''printf '%s\n' "$*" >> "$TEST_ROOT/gh.log"
+REAL_GH_STUB = r'''env | grep -v '^GH_TOKEN=' >> "$TEST_ROOT/env.log"
+printf '%s\n' "$*" >> "$TEST_ROOT/gh.log"
 printf '%s\n' "${GH_TOKEN:-no-token}"'''
 
 
@@ -143,8 +158,14 @@ class WrapperTests(unittest.TestCase):
     def touches(self):
         return len(self.log("touches"))
 
+    def refreshes(self):
+        """Refresh requests sent to GitHub."""
+        return self.log("curl.log").count("refresh_token@-")
+
     def expire_cache(self):
-        (self.state / "access").unlink()
+        cache = self.state / "cache"
+        _, token = cache.read_text().splitlines()
+        cache.write_text(f"1\n{token}\n")
 
     def login(self):
         result = self.run_wrapper("age-login")
@@ -168,6 +189,12 @@ class WrapperTests(unittest.TestCase):
         self.assertFalse((self.conf / "key.age").exists())
         self.assertFalse((self.conf / "refresh.age").exists())
 
+    def test_failed_relogin_drops_the_previous_cached_token(self):
+        # A login cut short must not leave one account's token beside another's files.
+        self.login()
+        self.assert_fails("could not store the refresh token", "age-login", FAIL_SAVE="1")
+        self.assert_fails("in a terminal", "api", "user")
+
     def test_login_names_a_missing_age_keygen(self):
         if shutil.which("age-keygen", path="/usr/bin:/bin"):
             self.skipTest("age-keygen is installed in the system path")
@@ -179,6 +206,8 @@ class WrapperTests(unittest.TestCase):
         native = "AGE-SECRET-KEY-1TEST\n"
         (self.conf / "identity").write_text(native)
         self.assert_fails("not an age-plugin-fido2prf identity", "age-login")
+        (self.conf / "identity").write_text("# no identity line\n")
+        self.assert_fails("not an age-plugin-fido2prf identity", "age-login")
         self.assertEqual(self.log("curl.log"), "")
         (self.conf / "identity").write_text("AGE-PLUGIN-FIDO2PRF-1TEST\n")
         self.login()
@@ -186,7 +215,7 @@ class WrapperTests(unittest.TestCase):
         (self.conf / "identity").write_text("AGE-PLUGIN-FIDO2PRF-1TEST\n" + native)
         self.assert_fails("not an age-plugin-fido2prf identity", "api", "user", tty=True)
         self.assertEqual(self.touches(), 1)
-        self.assertEqual(self.log("sent_refresh"), "")
+        self.assertEqual(self.refreshes(), 0)
 
     def test_refresh_takes_one_verification(self):
         self.login()
@@ -207,25 +236,99 @@ class WrapperTests(unittest.TestCase):
         # Without the key, nothing is sent to GitHub and the stored token survives.
         self.assert_fails("could not decrypt the login key; check the YubiKey",
                           "api", "user", tty=True, FAIL_FIDO="1")
-        self.assertEqual(self.log("sent_refresh"), "")
+        self.assertEqual(self.refreshes(), 0)
         self.assertTrue((self.conf / "refresh.age").exists())
         # A refresh token that does not match the key (tampering, or a login cut
         # short between its two files) is not sent either, and names the remedy.
         (self.conf / "refresh.age").write_text("to:age1attacker:loginrefresh\n")
         self.assert_fails("could not decrypt refresh token; run: gh age-login",
                           "api", "user", tty=True)
-        self.assertEqual(self.log("sent_refresh"), "")
-        # If the rotated token cannot be saved, the dead one is removed.
+        self.assertEqual(self.refreshes(), 0)
+        self.assertEqual(self.refreshes(), 0)
         (self.conf / "refresh.age").write_text("to:age1test:loginrefresh\n")
+        # A request that never reached GitHub, or that GitHub refused, keeps the login.
+        self.assert_fails("refresh request failed", "api", "user", tty=True, FAIL_CURL="1")
+        self.assert_fails("refresh failed: The token is bad", "api", "user", tty=True,
+                          REFRESH_RESPONSE='{"error":"bad_refresh_token","error_description":"The token is bad"}')
+        # A response that makes no sense is not echoed: it may hold tokens.
+        result = self.run_wrapper("api", "user", tty=True, REFRESH_RESPONSE='{"token":"leaked"}')
+        self.assertIn("refresh failed: unexpected response", result.stderr)
+        self.assertNotIn("leaked", result.stderr + result.stdout)
+        self.assertEqual((self.conf / "refresh.age").read_text(), "to:age1test:loginrefresh\n")
+        # If the rotated token cannot be saved, the remedy is named even when
+        # removing the dead one fails too.
+        self.script("rm", '[ "${FAIL_RM:-0}" = 0 ] || exit 1\nexec /bin/rm "$@"')
+        self.assert_fails("could not save the rotated refresh token; run: gh age-login",
+                          "api", "user", tty=True, FAIL_ENCRYPT="1", FAIL_RM="1")
         self.assert_fails("gh age-login", "api", "user", tty=True, FAIL_ENCRYPT="1")
         self.assertFalse((self.conf / "refresh.age").exists())
+
+    def test_refresh_rejects_an_unusable_access_token(self):
+        # The rotated refresh token is kept; nothing unusable is cached or passed on.
+        responses = ('{"access_token":"","refresh_token":"newrefresh","expires_in":28800}',
+                     '{"access_token":"access123","refresh_token":"newrefresh","expires_in":0}',
+                     '{"access_token":"access123","refresh_token":"newrefresh","expires_in":"1+1"}',
+                     '{"refresh_token":"newrefresh"}')
+        for response in responses:
+            with self.subTest(response=response):
+                self.login()
+                self.expire_cache()
+                self.assert_fails("no usable access token", "api", "user", tty=True,
+                                  REFRESH_RESPONSE=response)
+                self.assertEqual((self.conf / "refresh.age").read_text(), "to:age1test:newrefresh\n")
+                self.assert_fails("in a terminal", "api", "user")
+        self.assertEqual(self.log("gh.log").count("api user"), len(responses))  # the logins' own checks
+
+    def test_concurrent_refreshes_send_one_request(self):
+        # GitHub rotates the refresh token on every use: a second request would burn it.
+        flock = shutil.which("flock")
+        if not flock:
+            self.skipTest("needs flock")
+        self.login()
+        self.expire_cache()
+        (self.bin / "flock").unlink()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(
+                lambda _: self.run_wrapper("api", "user", tty=True, SLOW_REFRESH="1"), range(4)))
+        self.assertEqual([result.stdout.strip() for result in results], ["access123"] * 4)
+        self.assertEqual(self.refreshes(), 1)
+        self.assertEqual(self.touches(), 2)
+
+    def test_secrets_stay_out_of_child_environments(self):
+        # A name the caller exported stays exported when a shell assigns it.
+        names = ("key", "cached", "access", "tok", "token", "resp", "old_refresh",
+                 "new_refresh", "device_code", "user_code", "code_response")
+        inherited = dict.fromkeys(names, "inherited")
+        self.script("jq", f'env >> "$TEST_ROOT/env.log"\nexec "{shutil.which("jq")}" "$@"')
+        self.assertEqual(self.run_wrapper("age-login", **inherited).returncode, 0)
+        self.expire_cache()
+        for tty in (True, False):  # a refresh, then the cached token
+            result = self.run_wrapper("api", "user", tty=tty, **inherited)
+            self.assertEqual(result.stdout.strip(), "access123", result.stderr)
+        environments = self.log("env.log")
+        self.assertIn("TEST_ROOT=", environments)
+        for secret in ("AGE-SECRET-KEY-1TEST", "secretcode", "TEST-CODE", "loginaccess",
+                       "loginrefresh", "newrefresh", "access123"):
+            self.assertNotIn(secret, environments)
+
+    def test_real_gh_is_found_on_path_without_globbing(self):
+        real = self.root / "real"
+        trap = self.root / "trap/sub"
+        real.mkdir()
+        trap.mkdir(parents=True)
+        (real / "gh").write_text("#!/bin/sh\necho real\n")
+        (trap / "gh").write_text("#!/bin/sh\necho trap\n")
+        (real / "gh").chmod(0o755)
+        (trap / "gh").chmod(0o755)
+        path = f"{self.root}/trap/*:{real}:{self.env['PATH']}"
+        self.assertEqual(self.run_wrapper("--version", GH_REAL="", PATH=path).stdout.strip(), "real")
 
     def test_refresh_needs_a_terminal(self):
         self.login()
         self.expire_cache()
         self.assert_fails("in a terminal", "api", "user")
         self.assertEqual(self.touches(), 1)
-        self.assertEqual(self.log("sent_refresh"), "")
+        self.assertEqual(self.refreshes(), 0)
 
     def test_token_from_older_wrapper_needs_login(self):
         (self.conf / "refresh.age").write_text("fido:oldrefresh\n")
@@ -252,16 +355,20 @@ class WrapperTests(unittest.TestCase):
         alias.symlink_to(self.conf, target_is_directory=True)
         result = self.run_wrapper("api", "user", GH_AGE_DIR=str(alias))
         self.assertEqual(result.stdout.strip(), "loginaccess")
+        upper = Path(str(self.conf).upper())
+        if upper.exists():  # a case-insensitive volume, as on macOS
+            result = self.run_wrapper("api", "user", GH_AGE_DIR=str(upper))
+            self.assertEqual(result.stdout.strip(), "loginaccess")
 
     def test_logout_removes_token_files(self):
         self.login()
-        staged = (self.state / "access.tmp", self.state / "expires_at.tmp",
+        # Staged files, and the cache files of older versions.
+        staged = (self.state / "cache.tmp", self.state / "access", self.state / "expires_at",
                   self.conf / "refresh.age.tmp", self.conf / "key.age.tmp")
         for path in staged:
             path.write_text("staged")
         self.assertEqual(self.run_wrapper("age-logout").returncode, 0)
-        for path in staged + (self.state / "access", self.state / "expires_at",
-                              self.conf / "refresh.age", self.conf / "key.age"):
+        for path in staged + (self.state / "cache", self.conf / "refresh.age", self.conf / "key.age"):
             self.assertFalse(path.exists(), str(path))
 
     def test_concurrent_first_invocations(self):
@@ -284,19 +391,21 @@ exec /bin/mkdir "$@"''')
             return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
 
         self.assertEqual(tokens(), {"no-token"})  # not logged in
+        self.assertEqual(tokens(GH_TOKEN="ambient", GITHUB_TOKEN="ambient"), {"no-token"})
         self.assert_fails("no stored refresh token", "pr", "create", "--", "--help")
         self.login()
         self.assertEqual(tokens(), {"loginaccess"})
         self.expire_cache()
         self.assertEqual(tokens(tty=True), {"no-token"})
         self.assertEqual(self.touches(), 1)
-        self.assertEqual(self.log("sent_refresh"), "")
+        self.assertEqual(self.refreshes(), 0)
         # A real command that only looks like help is told why it has no token.
         self.assertIn("token expired", self.run_wrapper("pr", "create", "--title", "--help").stderr)
 
     def test_dash_h_goes_without_a_token_only_when_no_refresh_is_possible(self):
         # -h is help, or gh's --hostname, --host or --homepage.
         commands = (("pr", "list", "-h"), ("auth", "token", "-h", "github.com"),
+                    ("-h", "github.com", "api", "user"),
                     ("repo", "create", "name", "-h", "https://example.com"))
 
         def tokens(**kwargs):
@@ -318,7 +427,7 @@ exec /bin/mkdir "$@"''')
         for args in (("auth", "login"), ("auth", "login", "-h", "github.com"),
                      ("auth", "login", "--help"), ("auth", "-h", "github.com", "login"),
                      ("auth", "--scopes", "--help", "login"),
-                     ("-h", "github.com", "auth", "login"),
+                     ("-h", "github.com", "auth", "login"), ("auth", "-h", "--", "login"),
                      ("auth", "logout", "--hostname", "github.com"),
                      ("--hostname", "github.com", "auth", "logout")):
             with self.subTest(args=args):
@@ -330,7 +439,8 @@ exec /bin/mkdir "$@"''')
     def test_other_commands_may_mention_auth_and_login(self):
         self.login()
         for args in (("search", "repos", "auth", "login"), ("-R", "o/r", "pr", "list", "auth", "login"),
-                     ("auth", "status"), ("pr", "list", "--", "auth", "login")):
+                     ("auth", "status"), ("pr", "list", "--", "auth", "login"),
+                     ("auth", "status", "--json", "hosts", "--template", "login")):
             with self.subTest(args=args):
                 self.assertEqual(self.run_wrapper(*args).stdout.strip(), "loginaccess")
 
