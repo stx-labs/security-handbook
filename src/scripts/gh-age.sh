@@ -11,17 +11,23 @@
 # Files:
 #   $GH_AGE_DIR (default ~/.config/gh-age)
 #     identity     age-plugin-fido2prf identity (requires the matching key)
-#     refresh.age  the encrypted refresh token
+#     key.age      a per-login age key, encrypted to the identity
+#     refresh.age  the refresh token, encrypted to the per-login key
 #   $HOME/.gh-age-runtime/<configuration hash> (private, persists until logout)
 #     cached access token, its expiry, and a lock
 #
-# Needs: the real gh (2.103.0+), age, age-plugin-fido2prf, curl, jq, flock.
+# The FIDO2 identity is symmetric: encrypting to it needs the YubiKey just like
+# decrypting. The per-login key is what lets a refresh save the rotated token
+# with the same verification that read the old one. Its recipient is never
+# stored: it is derived from the unwrapped key, so there is no plaintext
+# recipient on disk to swap for someone else's.
+#
+# Needs: the real gh (2.103.0+), age (with age-keygen), age-plugin-fido2prf,
+# curl, jq, flock.
 # Set GH_REAL to the real gh binary, or it is looked up on PATH.
 set -eu
 
 CONF="${GH_AGE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh-age}"
-IDENTITY="$CONF/identity"
-REFRESH="$CONF/refresh.age"
 
 # gh's own OAuth app credentials. They are public, embedded in gh's source
 # (internal/authflow/flow.go), and needed for the refresh grant.
@@ -61,6 +67,7 @@ state_mode=${state_info#* }
 mkdir -p "$CONF" || die "cannot create configuration directory: $CONF"
 CONF=$(CDPATH= cd -P "$CONF" && pwd -P) || die "cannot resolve configuration directory"
 IDENTITY="$CONF/identity"
+KEY="$CONF/key.age"
 REFRESH="$CONF/refresh.age"
 if command -v sha256sum >/dev/null 2>&1; then
   conf_hash=$(printf '%s' "$CONF" | sha256sum)
@@ -93,96 +100,73 @@ fi
 case "${1:-}" in
   "" | -h | --help | help | --version | version | completion | __complete | __completeNoDesc)
     exec "$GH_REAL" "$@" ;;
+  auth)
+    # Checked before any help handling: -h is --hostname for these commands.
+    case "${2:-}" in
+      login) die "use 'gh age-login' instead of 'gh auth login'" ;;
+      logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
+    esac
+    ;;
 esac
 
-# Ask gh for the built-in command's flag descriptions, without passing any of
-# the user's flags or invoking an extension. Unknown options remain ambiguous.
-command_help() {
-  case "${1:-}" in
-    api|agent-task|alias|attestation|auth|browse|cache|codespace|completion|config|discussion|gist|gpg-key|issue|label|org|pr|project|release|repo|ruleset|run|search|secret|ssh-key|status|variable|workflow) ;;
-    *) return 1 ;;
-  esac
-  # Do not pass resource arguments to the probe. Only known nested command
-  # groups need a third word.
-  case "${2:-}" in ''|-*|*[!a-zA-Z0-9_./:-]*) GH_AGE_HELP_PROBE=1 "$GH_REAL" "$1" --help ;;
-    *) case "$1:$2:${3:-}" in
-         repo:autolink:[a-z]*|repo:deploy-key:[a-z]*|repo:gitignore:[a-z]*|repo:license:[a-z]*|issue:artifact:[a-z]*|codespace:ports:[a-z]*)
-           case "$3" in *[!a-zA-Z0-9_-]*) return 1 ;; esac
-           GH_AGE_HELP_PROBE=1 "$GH_REAL" "$1" "$2" "$3" --help ;;
-         api:*|browse:*|status:*|completion:*) GH_AGE_HELP_PROBE=1 "$GH_REAL" "$1" --help ;;
-         *) GH_AGE_HELP_PROBE=1 "$GH_REAL" "$1" "$2" --help ;;
-       esac ;;
-  esac
+clear_cache() { rm -f "$STATE/access" "$STATE/access.tmp" "$STATE/expires_at" "$STATE/expires_at.tmp"; }
+
+# Print the cached access token if it is valid for at least five more minutes.
+# Safe without the lock: writers replace the token before its expiry, so a
+# reader never pairs an old token with a new expiry.
+cached_token() {
+  now=$(date +%s)
+  expires_at=$(cat "$STATE/expires_at" 2>/dev/null) || return 1
+  [ "$expires_at" -gt $((now + 300)) ] 2>/dev/null || return 1
+  [ -s "$STATE/access" ] || return 1
+  cat "$STATE/access" 2>/dev/null
 }
 
-# Only inspect help metadata when a help flag might occur before a separator.
-possible_help=0
+# A help flag needs no token, but -h/--help can also be an option's value
+# (gh pr create --title --help), and telling the two apart takes gh's own flag
+# tables. Don't guess: pass the cached token if there is one, and never ask for
+# the YubiKey. A real command then still works, and help never prompts. With no
+# cached token, a real command fails in gh as unauthenticated. -- ends options.
+help=0
 for arg in "$@"; do
   [ "$arg" != -- ] || break
-  case "$arg" in -h|--help) possible_help=1; break ;; esac
-done
-boolean_flags='|'
-if [ "$possible_help" -eq 1 ]; then
-  help_text=$(NO_COLOR=1 CLICOLOR=0 TERM=dumb command_help "$@" 2>/dev/null) || help_text=''
-  boolean_flags=$(printf '%s\n' "$help_text" | awk '
-    /^FLAGS$/ || /^INHERITED FLAGS$/ { section=1; next }
-    /^[A-Z][A-Z ]*$/ { section=0 }
-    section && /^  / {
-      sub(/^ +/, "")
-      short=""
-      if ($0 ~ /^-[[:alnum:]], /) { short=substr($0, 1, 2); sub(/^-[[:alnum:]], /, "") }
-      if ($0 ~ /^--[[:alnum:]-]+  /) {
-        sub(/  .*/, "")
-        printf "|%s", $0
-        if (short != "") printf "|%s", short
-      }
-    }
-    END { printf "|" }
-  ')
-fi
-
-# Treat a help flag as such only when it cannot be an option's value. Unknown
-# options are conservatively assumed to take a value; -- ends option parsing.
-option_value=0
-for arg in "$@"; do
-  [ "$arg" != -- ] || break
-  if [ "$option_value" -eq 1 ]; then
-    option_value=0
-    continue
-  fi
   case "$arg" in
-    -h|--help) exec "$GH_REAL" "$@" ;;
-    --*=*) ;;
-    -?*) case "$boolean_flags" in *"|$arg|"*) ;; *) option_value=1 ;; esac ;;
+    --help) help=1 ;;
+    # gh uses -h for --hostname, --host and --homepage in these groups.
+    -h) case "$1" in auth | config | repo) ;; *) help=1 ;; esac ;;
   esac
 done
+if [ "$help" -eq 1 ]; then
+  if token=$(cached_token); then export GH_TOKEN="$token"; fi
+  exec "$GH_REAL" "$@"
+fi
 
 # Serialise token work: GitHub rotates the refresh token on every use, so two
 # concurrent refreshes would burn it.
 exec 9>"$STATE/lock"
 flock 9
 
-save_refresh() { # token on stdin; FIDO2 verification is needed for encryption
+save_refresh() { # $1: recipient of the per-login key; token on stdin. No YubiKey needed.
   rm -f "$REFRESH.tmp"
-  age -e -i "$IDENTITY" -o "$REFRESH.tmp" && mv "$REFRESH.tmp" "$REFRESH"
+  age -e -r "$1" -o "$REFRESH.tmp" && mv "$REFRESH.tmp" "$REFRESH"
 }
 
-clear_cache() { rm -f "$STATE/access" "$STATE/access.tmp" "$STATE/expires_at" "$STATE/expires_at.tmp"; }
-
 access_token() {
-  now=$(date +%s)
-  if [ -s "$STATE/access" ] && [ -s "$STATE/expires_at" ] &&
-     [ "$(cat "$STATE/expires_at")" -gt $((now + 300)) ]; then
-    cat "$STATE/access"
-    return
-  fi
+  if cached_token; then return; fi
 
   [ -f "$REFRESH" ] || die "no stored refresh token; run: gh age-login"
+  [ -f "$KEY" ] || die "the stored refresh token was saved by an older gh-age; run: gh age-login"
   [ -t 0 ] && [ -t 2 ] || die "token expired; run 'gh api user' in a terminal"
   echo "gh-age: refreshing GitHub token (YubiKey PIN/touch may be needed)" >&2
 
-  # Do not contact GitHub if decryption fails. Keep the token off the command line.
-  old_refresh=$(age -d -i "$IDENTITY" "$REFRESH") || die "could not decrypt refresh token"
+  # The one verification: unwrap the per-login key. It decrypts the refresh
+  # token, and its recipient encrypts the rotated one. Do not contact GitHub if
+  # decryption fails. Keep secrets off the command line.
+  key=$(age -d -i "$IDENTITY" "$KEY") || die "could not decrypt the login key"
+  recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not read the login key"
+  old_refresh=$(printf '%s\n' "$key" | age -d -i - "$REFRESH") || die "could not decrypt refresh token"
+  unset key
+  now=$(date +%s)
   resp=$(printf '%s' "$old_refresh" | curl -fsS https://github.com/login/oauth/access_token \
       -H 'Accept: application/json' \
       -d grant_type=refresh_token \
@@ -204,8 +188,7 @@ gh-age: if the refresh token was revoked or expired, run: gh age-login"
     clear_cache
     die "refresh response did not contain a new refresh token; run: gh age-login"
   fi
-  echo "gh-age: verify again to save the rotated refresh token" >&2
-  if ! printf '%s\n' "$new_refresh" | save_refresh; then
+  if ! printf '%s\n' "$new_refresh" | save_refresh "$recipient"; then
     rm -f "$REFRESH" "$REFRESH.tmp"
     clear_cache
     die "could not save the rotated refresh token; run: gh age-login"
@@ -230,6 +213,14 @@ case "${1:-}" in
       case "$2" in *[!a-zA-Z0-9_:,.-]*|'') die "invalid scopes";; esac
       scopes="$scopes $(printf '%s' "$2" | tr ',' ' ')"
     fi
+    # A fresh key for this login. Wrapping it is the login's one verification,
+    # done before GitHub issues anything: without the YubiKey, login stops here.
+    key=$(age-keygen 2>/dev/null) || die "could not generate a login key"
+    recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not generate a login key"
+    echo "gh-age: verify with your YubiKey (PIN/touch) to protect this login" >&2
+    rm -f "$KEY.tmp"
+    printf '%s\n' "$key" | age -e -i "$IDENTITY" -o "$KEY.tmp" || die "could not encrypt the login key"
+    unset key
     code_response=$(curl -fsS https://github.com/login/device/code \
       -H 'Accept: application/json' -d "client_id=$CLIENT_ID" \
       --data-urlencode "scope=$scopes") || die "could not start GitHub device authorization"
@@ -263,7 +254,9 @@ case "${1:-}" in
     expires_in=$(printf '%s' "$resp" | jq -er '.expires_in | select(type == "number" and floor == . and . > 0)') || die "authorization response has no valid expiry"
     # Anchor the cached expiry before the token was issued.
     issued_before=$((deadline - lifetime))
-    printf '%s\n' "$tok" | save_refresh || die "could not encrypt refresh token; revoke GitHub CLI at https://github.com/settings/applications"
+    if ! { printf '%s\n' "$tok" | save_refresh "$recipient" && mv "$KEY.tmp" "$KEY"; }; then
+      die "could not store the refresh token; revoke GitHub CLI at https://github.com/settings/applications"
+    fi
     unset tok resp
     clear_cache
     printf '%s' "$access" > "$STATE/access"
@@ -275,17 +268,11 @@ case "${1:-}" in
     exit 0
     ;;
   age-logout)
-    rm -f "$REFRESH" "$REFRESH.tmp"
+    rm -f "$REFRESH" "$REFRESH.tmp" "$KEY" "$KEY.tmp"
     clear_cache
     echo "gh-age: local tokens deleted. To revoke them on GitHub, remove" >&2
     echo "gh-age: GitHub CLI at https://github.com/settings/applications" >&2
     exit 0
-    ;;
-  auth)
-    case "${2:-}" in
-      login) die "use 'gh age-login' instead of 'gh auth login'" ;;
-      logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
-    esac
     ;;
 esac
 
