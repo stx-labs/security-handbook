@@ -96,20 +96,47 @@ if [ -z "$GH_REAL" ]; then
   [ -n "$GH_REAL" ] || die "cannot find the real gh on PATH; set GH_REAL"
 fi
 
+# Native login and logout would bypass the YubiKey-protected token. gh accepts
+# flags, with their values, before and between the command words (gh -h
+# github.com auth login), so find the command as gh would, not by position: an
+# argument that follows a flag may be that flag's value.
+cmd='' after_flag=0
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    -*) after_flag=1; continue ;;
+  esac
+  if [ "$cmd" = auth ]; then
+    case "$arg" in
+      login) die "use 'gh age-login' instead of 'gh auth login'" ;;
+      logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
+    esac
+  elif [ "$arg" = auth ]; then
+    cmd=auth
+  elif [ "$after_flag" -eq 0 ]; then
+    break # some other command
+  fi
+  after_flag=0
+done
+
 # Commands that need no token: don't make the YubiKey blink for tab completion.
 case "${1:-}" in
   "" | -h | --help | help | --version | version | completion | __complete | __completeNoDesc)
     exec "$GH_REAL" "$@" ;;
-  auth)
-    case "${2:-}" in
-      login) die "use 'gh age-login' instead of 'gh auth login'" ;;
-      logout) die "use 'gh age-logout' instead of 'gh auth logout'" ;;
-    esac
-    ;;
 esac
 
 clear_cache() { rm -f "$STATE/access" "$STATE/access.tmp" "$STATE/expires_at" "$STATE/expires_at.tmp"; }
 forget_login() { rm -f "$REFRESH" "$REFRESH.tmp" "$KEY" "$KEY.tmp"; clear_cache; }
+can_refresh() { [ -f "$REFRESH" ] && [ -f "$KEY" ] && [ -t 0 ] && [ -t 2 ]; }
+
+# Only a FIDO2 identity ties the stored tokens to the YubiKey: a native age key
+# in this file would read and write them with no verification at all.
+check_identity() {
+  [ -s "$IDENTITY" ] || die "missing $IDENTITY (age-plugin-fido2prf identity)"
+  if grep -v -e '^#' -e '^[[:space:]]*$' "$IDENTITY" | grep -qv '^AGE-PLUGIN-FIDO2PRF-1'; then
+    die "$IDENTITY is not an age-plugin-fido2prf identity"
+  fi
+}
 
 # Print the cached access token if it is valid for at least five more minutes.
 # Safe without the lock: writers replace the token before its expiry, so a
@@ -125,16 +152,27 @@ cached_token() {
 # --help needs no token, but it can also be an option's value (gh pr create
 # --title --help), and telling the two apart takes gh's own flag tables. Don't
 # guess: pass the cached token if there is one, and never ask for the YubiKey.
-# -h is not counted: gh also uses it for --hostname, --host and --homepage.
-help=0
-for arg in "$@"; do
-  case "$arg" in
-    --) break ;;
-    --help) help=1; break ;;
-  esac
-done
-if [ "$help" -eq 1 ]; then
-  if token=$(cached_token); then export GH_TOKEN="$token"; fi
+# -h is help too, except where gh uses it for --hostname, --host or --homepage,
+# so it only goes without a token when a refresh could not happen anyway.
+tokenless=0
+case "${1:-}" in
+  age-login | age-logout) ;; # ours: they report their own usage
+  *)
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        --help) tokenless=1 ;;
+        -h) can_refresh || tokenless=1 ;;
+      esac
+    done
+    ;;
+esac
+if [ "$tokenless" -eq 1 ]; then
+  if token=$(cached_token); then
+    export GH_TOKEN="$token"
+  elif [ -f "$REFRESH" ]; then
+    echo "gh-age: token expired; running gh without one. To refresh it, run 'gh api user' in a terminal" >&2
+  fi
   exec "$GH_REAL" "$@"
 fi
 
@@ -154,12 +192,13 @@ access_token() {
   [ -f "$REFRESH" ] || die "no stored refresh token; run: gh age-login"
   [ -f "$KEY" ] || die "the stored refresh token was saved by an older gh-age; run: gh age-login"
   [ -t 0 ] && [ -t 2 ] || die "token expired; run 'gh api user' in a terminal"
+  check_identity
   echo "gh-age: refreshing GitHub token (YubiKey PIN/touch may be needed)" >&2
 
   # Do not contact GitHub if decryption fails. Keep secrets off the command line.
-  key=$(age -d -i "$IDENTITY" "$KEY") || die "could not decrypt the login key"
-  recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not read the login key"
-  old_refresh=$(printf '%s\n' "$key" | age -d -i - "$REFRESH") || die "could not decrypt refresh token"
+  key=$(age -d -i "$IDENTITY" "$KEY") || die "could not decrypt the login key; check the YubiKey, or run: gh age-login"
+  recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not read the login key; run: gh age-login"
+  old_refresh=$(printf '%s\n' "$key" | age -d -i - "$REFRESH") || die "could not decrypt refresh token; run: gh age-login"
   unset key
   now=$(date +%s)
   resp=$(printf '%s' "$old_refresh" | curl -fsS https://github.com/login/oauth/access_token \
@@ -199,7 +238,7 @@ gh-age: if the refresh token was revoked or expired, run: gh age-login"
 case "${1:-}" in
   age-login)
     shift
-    [ -s "$IDENTITY" ] || die "missing $IDENTITY (age-plugin-fido2prf identity)"
+    check_identity
     scopes='repo read:org gist offline_access'
     if [ "$#" -gt 0 ]; then
       [ "$#" -eq 2 ] && [ "$1" = --scopes ] || die "usage: gh age-login [--scopes scope1,scope2]"
@@ -207,6 +246,7 @@ case "${1:-}" in
       scopes="$scopes $(printf '%s' "$2" | tr ',' ' ')"
     fi
     # Wrap a fresh key before GitHub issues anything: no YubiKey, no login.
+    command -v age-keygen >/dev/null 2>&1 || die "age-keygen not found; it is installed with age"
     key=$(age-keygen 2>/dev/null) || die "could not generate a login key"
     recipient=$(printf '%s\n' "$key" | age-keygen -y) && [ -n "$recipient" ] || die "could not generate a login key"
     echo "gh-age: verify with your YubiKey (PIN/touch) to protect this login" >&2
@@ -260,6 +300,7 @@ case "${1:-}" in
     exit 0
     ;;
   age-logout)
+    [ "$#" -eq 1 ] || die "usage: gh age-logout"
     forget_login
     echo "gh-age: local tokens deleted. To revoke them on GitHub, remove" >&2
     echo "gh-age: GitHub CLI at https://github.com/settings/applications" >&2

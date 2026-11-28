@@ -84,7 +84,7 @@ class WrapperTests(unittest.TestCase):
         self.home.mkdir(mode=0o700)
         self.conf = self.home / ".config/gh-age"
         self.conf.mkdir(parents=True)
-        (self.conf / "identity").write_text("identity\n")
+        (self.conf / "identity").write_text("# a comment\nAGE-PLUGIN-FIDO2PRF-1TEST\n")
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.script("flock", "exit 0")
@@ -168,6 +168,26 @@ class WrapperTests(unittest.TestCase):
         self.assertFalse((self.conf / "key.age").exists())
         self.assertFalse((self.conf / "refresh.age").exists())
 
+    def test_login_names_a_missing_age_keygen(self):
+        if shutil.which("age-keygen", path="/usr/bin:/bin"):
+            self.skipTest("age-keygen is installed in the system path")
+        (self.bin / "age-keygen").unlink()
+        self.assert_fails("age-keygen not found", "age-login", PATH=f"{self.bin}:/usr/bin:/bin")
+
+    def test_identity_must_be_a_fido2_identity(self):
+        # A native age key would protect nothing: refuse it before any use.
+        native = "AGE-SECRET-KEY-1TEST\n"
+        (self.conf / "identity").write_text(native)
+        self.assert_fails("not an age-plugin-fido2prf identity", "age-login")
+        self.assertEqual(self.log("curl.log"), "")
+        (self.conf / "identity").write_text("AGE-PLUGIN-FIDO2PRF-1TEST\n")
+        self.login()
+        self.expire_cache()
+        (self.conf / "identity").write_text("AGE-PLUGIN-FIDO2PRF-1TEST\n" + native)
+        self.assert_fails("not an age-plugin-fido2prf identity", "api", "user", tty=True)
+        self.assertEqual(self.touches(), 1)
+        self.assertEqual(self.log("sent_refresh"), "")
+
     def test_refresh_takes_one_verification(self):
         self.login()
         self.expire_cache()
@@ -185,12 +205,15 @@ class WrapperTests(unittest.TestCase):
         self.login()
         self.expire_cache()
         # Without the key, nothing is sent to GitHub and the stored token survives.
-        self.assert_fails("could not decrypt the login key", "api", "user", tty=True, FAIL_FIDO="1")
+        self.assert_fails("could not decrypt the login key; check the YubiKey",
+                          "api", "user", tty=True, FAIL_FIDO="1")
         self.assertEqual(self.log("sent_refresh"), "")
         self.assertTrue((self.conf / "refresh.age").exists())
-        # A tampered refresh token does not decrypt, and is not sent either.
+        # A refresh token that does not match the key (tampering, or a login cut
+        # short between its two files) is not sent either, and names the remedy.
         (self.conf / "refresh.age").write_text("to:age1attacker:loginrefresh\n")
-        self.assert_fails("could not decrypt refresh token", "api", "user", tty=True)
+        self.assert_fails("could not decrypt refresh token; run: gh age-login",
+                          "api", "user", tty=True)
         self.assertEqual(self.log("sent_refresh"), "")
         # If the rotated token cannot be saved, the dead one is removed.
         (self.conf / "refresh.age").write_text("to:age1test:loginrefresh\n")
@@ -261,40 +284,75 @@ exec /bin/mkdir "$@"''')
             return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
 
         self.assertEqual(tokens(), {"no-token"})  # not logged in
+        self.assert_fails("no stored refresh token", "pr", "create", "--", "--help")
         self.login()
         self.assertEqual(tokens(), {"loginaccess"})
         self.expire_cache()
         self.assertEqual(tokens(tty=True), {"no-token"})
         self.assertEqual(self.touches(), 1)
         self.assertEqual(self.log("sent_refresh"), "")
+        # A real command that only looks like help is told why it has no token.
+        self.assertIn("token expired", self.run_wrapper("pr", "create", "--title", "--help").stderr)
 
-    def test_arguments_that_are_not_help(self):
-        # After --, and -h: gh also uses it for --hostname, --host and --homepage.
-        for args in (("pr", "create", "--", "--help"), ("pr", "list", "-h"),
-                     ("auth", "token", "-h", "github.com"),
-                     ("repo", "create", "name", "-h", "https://example.com")):
-            with self.subTest(args=args):
-                self.assert_fails("no stored refresh token", *args)
-        self.assertEqual(self.log("gh.log"), "")
+    def test_dash_h_goes_without_a_token_only_when_no_refresh_is_possible(self):
+        # -h is help, or gh's --hostname, --host or --homepage.
+        commands = (("pr", "list", "-h"), ("auth", "token", "-h", "github.com"),
+                    ("repo", "create", "name", "-h", "https://example.com"))
+
+        def tokens(**kwargs):
+            return {self.run_wrapper(*args, **kwargs).stdout.strip() for args in commands}
+
+        self.assertEqual(tokens(), {"no-token"})  # not logged in
+        self.login()
+        self.assertEqual(tokens(), {"loginaccess"})
+        self.expire_cache()
+        self.assertEqual(tokens(), {"no-token"})  # no terminal to verify on
+        self.assertEqual(self.touches(), 1)
+        self.assertEqual(tokens(tty=True), {"access123"})  # one refresh, then cached
+        self.assertEqual(self.touches(), 2)
 
     def test_native_login_and_logout_are_blocked(self):
         self.login()
         (self.root / "gh.log").unlink()
+        # gh takes flags and their values before and between the command words.
         for args in (("auth", "login"), ("auth", "login", "-h", "github.com"),
-                     ("auth", "login", "--help"), ("auth", "logout", "-h", "github.com"),
-                     ("auth", "logout", "--hostname", "github.com")):
+                     ("auth", "login", "--help"), ("auth", "-h", "github.com", "login"),
+                     ("auth", "--scopes", "--help", "login"),
+                     ("-h", "github.com", "auth", "login"),
+                     ("auth", "logout", "--hostname", "github.com"),
+                     ("--hostname", "github.com", "auth", "logout")):
             with self.subTest(args=args):
-                self.assert_fails("age-" + args[1], *args)
+                self.assert_fails("age-login" if "login" in args else "age-logout", *args)
+        self.expire_cache()  # the same holds with no token to hand over
+        self.assert_fails("age-login", "auth", "--scopes", "--help", "login")
         self.assertEqual(self.log("gh.log"), "")
+
+    def test_other_commands_may_mention_auth_and_login(self):
+        self.login()
+        for args in (("search", "repos", "auth", "login"), ("-R", "o/r", "pr", "list", "auth", "login"),
+                     ("auth", "status"), ("pr", "list", "--", "auth", "login")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_wrapper(*args).stdout.strip(), "loginaccess")
+
+    def test_own_commands_report_usage_for_help(self):
+        self.login()
+        self.assert_fails("usage: gh age-login", "age-login", "--help")
+        self.assert_fails("usage: gh age-logout", "age-logout", "--help")
+        self.assertTrue((self.conf / "refresh.age").exists())
 
     @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
     def test_with_real_age(self):
-        # A native age key stands in for the FIDO2 identity; the commands are the same.
-        (self.bin / "age").unlink()
+        # Real age does the cryptography. A native key stands in for the YubiKey:
+        # the stub swaps it in wherever the wrapper names the FIDO2 identity.
+        native = self.root / "native-key"
+        subprocess.run(["age-keygen", "-o", str(native)], check=True, capture_output=True)
         (self.bin / "age-keygen").unlink()
-        identity = self.conf / "identity"
-        identity.unlink()
-        subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
+        self.script("age", f'''for arg in "$@"; do
+  shift
+  [ "$arg" != "{self.conf.resolve() / "identity"}" ] || arg="{native}"
+  set -- "$@" "$arg"
+done
+exec "{shutil.which("age")}" "$@"''')
         self.login()
         # The second refresh shows that the rotated token was saved readably.
         for sent in ("loginrefresh", "newrefresh"):
