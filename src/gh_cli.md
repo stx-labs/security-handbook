@@ -16,24 +16,31 @@ age-logout`.
 This setup makes a tradeoff between convenience and protection against
 [credential theft](./threat_model.md):
 
-1. At login, it uses GitHub's device authorization flow and requests an
-   expiring access token and a refresh token. It handles the response in memory
-   and encrypts the refresh token using your YubiKey's FIDO2 credential.
+1. At login, it creates a fresh encryption key and protects it with your
+   YubiKey's FIDO2 credential, which takes your
+   [FIDO PIN](./hardware_security_keys.md#set-a-fido-pin) and a touch. It then
+   uses GitHub's device authorization flow to request an expiring access token
+   and a refresh token, handles the response in memory, and encrypts the
+   refresh token to that key.
 2. The access token authorizes GitHub API calls. The wrapper stores it
    **unencrypted on disk** in a private per-user directory and supplies it to
    `gh` through `GH_TOKEN`. GitHub determines its lifetime (typically eight
    hours); the wrapper uses the expiry returned by GitHub.
-3. When the access token is near expiry, the wrapper decrypts the refresh token
-   with your [FIDO PIN](./hardware_security_keys.md#set-a-fido-pin) and
-   touch, exchanges it for a new token pair, then asks you to verify again to
-   encrypt the rotated refresh token. The key is required for both operations.
+3. When the access token is near expiry, the wrapper asks for your FIDO PIN and
+   a touch once to unlock the login's encryption key. It decrypts the refresh
+   token, exchanges it for a new token pair, and encrypts the rotated refresh
+   token to the same key. Reading a stored refresh token always requires the
+   YubiKey; saving a new one does not.
 
 The YubiKey protects the refresh token at rest; it does **not** approve every
 GitHub operation. A process with access to your account's files or environment
 can steal and reuse the cached access token without the key until it expires or
 is revoked. A persistent compromise can also wait for you to unlock the key or
-capture credentials while they are in memory. The directory's permissions
-protect against other local users, not processes running as you.
+capture credentials while they are in memory. That includes the login's
+encryption key, which stays the same until your next `gh age-login`: once
+captured, it decrypts later refresh tokens from disk without the YubiKey. The
+directory's permissions protect against other local users, not processes
+running as you.
 [EDR](./work_devices.md#endpoint-detection-and-response-edr) helps detect
 malware on the device.
 
@@ -47,7 +54,7 @@ use a USB key.
 ### 1. Install dependencies
 
 ```sh
-brew install age jq flock go libfido2 openssl@3 pkg-config
+brew install age jq flock go libfido2 pkg-config
 gh_age_build_dir=$(mktemp -d)
 if (
   git clone --depth 1 --branch v0.2.4 \
@@ -55,9 +62,12 @@ if (
   test "$(git -C "$gh_age_build_dir/typage" rev-parse HEAD)" = \
     31e8d9aee8ca5fc1d12d1121abdc120ea3dcc43a &&
   cd "$gh_age_build_dir/typage" &&
-  go install ./fido2prf/cmd/age-plugin-fido2prf
+  CGO_CFLAGS="$(pkg-config --cflags libfido2)" \
+  CGO_LDFLAGS="$(pkg-config --libs-only-L libfido2)" \
+    go install -tags dynamic ./fido2prf/cmd/age-plugin-fido2prf
 ); then
-  echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc
+  grep -qsxF 'export PATH="$HOME/go/bin:$PATH"' ~/.zshrc ||
+    echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.zshrc
   export PATH="$HOME/go/bin:$PATH"
 else
   echo 'Plugin installation failed.' >&2
@@ -68,6 +78,8 @@ This builds [FiloSottile's FIDO2 plugin][fido2prf] from its GitHub `v0.2.4`
 tag, checking the commit before installing. If cloning, verification, or the
 build fails, stop and [contact security](./contacts.md). The build still
 downloads Go dependencies according to the repository's `go.mod` and `go.sum`.
+The plugin links against Homebrew's `libfido2`: if it stops starting after a
+Homebrew upgrade, repeat this step.
 The plugin is installed in Go's default binary directory.
 If you have set `GOBIN` or `GOPATH`, add the corresponding binary directory to
 `PATH` instead. Confirm that `age-plugin-fido2prf` is on your `PATH`.
@@ -116,19 +128,36 @@ git config --global --get-regexp 'credential.*github'
 
 ### 4. Install the `gh` wrapper
 
-Download the [wrapper](./scripts/gh-age.sh) from this handbook, or use a local
-checkout of this repository. From the repository root, run:
+Download the [wrapper](./scripts/gh-age.sh) from this handbook, check it
+against the pinned SHA-256, and install it:
 
 ```sh
-mkdir -p ~/.local/bin
-install -m 755 src/scripts/gh-age.sh ~/.local/bin/gh
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
-source ~/.zshrc; rehash
-whence -a gh   # ~/.local/bin/gh should appear first
+gh_age_sha256=96d06212b47cbfc16619bfeb75525c16b61989a5d4fe579e6c420baf9322cef5
+gh_age_script="$(mktemp -d)/gh-age.sh"
+curl -fsSL -o "$gh_age_script" \
+  https://security-handbook.stackslabs.com/scripts/gh-age.sh
+if echo "$gh_age_sha256  $gh_age_script" | shasum -a 256 -c - &&
+   mkdir -p ~/.local/bin &&
+   install -m 755 "$gh_age_script" ~/.local/bin/gh
+then
+  grep -qsxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.zshrc ||
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+  source ~/.zshrc; rehash
+  whence -a gh   # ~/.local/bin/gh should appear first
+else
+  echo 'Wrapper installation failed.' >&2
+fi
 ```
 
-If you downloaded the wrapper, use its downloaded path in the `install` command
-instead of `src/scripts/gh-age.sh`.
+If the download or the check fails, stop and [contact security](./contacts.md).
+To install from a local checkout of this repository instead, set
+`gh_age_script=src/scripts/gh-age.sh` and skip the `curl` command; the same
+check applies.
+
+The checksum identifies the wrapper as reviewed in this repository. It catches
+a corrupted or outdated copy, and lets you audit an installed one later with
+`shasum -a 256 ~/.local/bin/gh`. It does not protect against a compromised
+handbook, which would also control these instructions.
 
 > GUI apps, IDEs, and coding agents that don't read `~/.zshrc` should be
   pointed to `~/.local/bin/gh`.
@@ -138,14 +167,23 @@ instead of `src/scripts/gh-age.sh`.
 ```sh
 gh_age_dir="${GH_AGE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh-age}"
 mkdir -p "$gh_age_dir"
-umask 077
-age-plugin-fido2prf -generate age-encryption.org > "$gh_age_dir/identity"
+if [ -e "$gh_age_dir/identity" ]; then
+  echo 'An identity already exists; it was left untouched.' >&2
+elif (umask 077
+  age-plugin-fido2prf -generate age-encryption.org > "$gh_age_dir/identity.tmp"
+); then
+  mv "$gh_age_dir/identity.tmp" "$gh_age_dir/identity"
+else
+  echo 'Identity generation failed.' >&2
+fi
 ```
 
 Insert only the intended YubiKey, then enter its FIDO PIN and touch it when
-prompted. Check that the file begins with `AGE-PLUGIN-FIDO2PRF-1`. The identity
+prompted. Check that the file begins with `AGE-PLUGIN-FIDO2PRF-1`; the wrapper
+refuses any other kind of identity. The identity
 is tied to that YubiKey; it does not work with your backup key. If generation
-fails, remove the incomplete identity file and retry.
+fails, run the block again. An existing identity is never overwritten: to
+replace one, delete it first, then log in again.
 
 ### 6. Log in and verify
 
@@ -154,20 +192,31 @@ gh age-login
 gh api user --jq .login   # prints your username
 ```
 
-Open the GitHub URL shown by `gh age-login`, enter the one-time code and
-authorize the application. Verify with your FIDO PIN and touch when prompted.
+Verify with your FIDO PIN and touch when prompted; without the YubiKey, login
+stops before GitHub issues a token. Then open the GitHub URL shown by `gh
+age-login`, enter the one-time code and authorize the application.
 
 Verify that searching **Keychain Access** for `gh:github.com` returns nothing.
 
 ## Day-to-day usage
 
-- **Prompts:** When the access token expires, `gh` will prompt for your [FIDO
-  PIN](./hardware_security_keys.md#set-a-fido-pin) and a touch to read the
-  refresh token, then again to save the rotated token. Login and verification
-  also require these interactions. Noninteractive use requires a valid cached
-  access token.
+- **Prompts:** When the access token expires, `gh` will prompt once for your
+  [FIDO PIN](./hardware_security_keys.md#set-a-fido-pin) and a touch. Login
+  prompts once too. Noninteractive use requires a valid cached access token.
+- **Help:** A command with `--help` never prompts. If the access token has
+  expired, it runs without one, so `--help` given as an option's value fails as
+  unauthenticated: run `gh api user` in a terminal, then retry. `-h` works the
+  same way when no refresh is possible (before login, or without a terminal);
+  otherwise it may prompt, because `gh` also uses `-h` for other options.
+- **Upgrading the wrapper:** Repeat step 4, then run `gh age-login`. A newer
+  wrapper may not read tokens stored by an older one, and a new login also
+  replaces the encryption key.
 - **Scripts:** Call `gh` (or `gh auth token`) on demand. Do not export or cache
   tokens in environment variables or files.
+- **Native login:** The wrapper refuses `gh auth login` and `gh auth logout`
+  so that you don't run them out of habit. It is a reminder, not a barrier: a
+  `gh` alias or the real binary still reaches them, so don't use either for
+  that.
 - **Logging out:** Run `gh age-logout` to delete local tokens, and revoke
   **GitHub CLI** at [github.com/settings/applications][github-applications] to invalidate them
   on GitHub.
